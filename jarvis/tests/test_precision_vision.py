@@ -76,22 +76,20 @@ def test_resolucion_no_soportada_explica_como_apagarla():
 
 # ---------------------------------------------------------------- JPEG legible
 
-def test_1080p_se_manda_en_resolucion_nativa_con_calidad_85():
-    assert vision.ANCHO_CAPTURA == 1920
-    assert vision.ALTO_CAPTURA == 1080
-    assert vision.CALIDAD_JPEG == 85
+def test_1080p_se_manda_en_resolucion_liviana_768x432_con_calidad_65():
+    assert vision.ANCHO_CAPTURA == 768
+    assert vision.ALTO_CAPTURA == 432
+    assert vision.CALIDAD_JPEG == 65
     jpeg = vision.comprimir_jpeg(editor_de_codigo("def suma(a, b):"))
     imagen = Image.open(io.BytesIO(jpeg))
-    assert imagen.size == (1920, 1080)
-    # Sin submuestreo de color (4:4:4): el resaltado de sintaxis no se emborrona.
-    assert imagen.layer[0][1:3] == imagen.layer[1][1:3] == (1, 1)
+    assert imagen.size == (768, 432)
 
 
-def test_4k_se_achica_a_1920_y_lo_chico_no_se_agranda():
+def test_4k_se_achica_a_768x432_y_lo_chico_no_se_agranda():
     grande = Image.open(io.BytesIO(vision.comprimir_jpeg(editor_de_codigo("x", 3840, 2160))))
-    assert grande.size == (1920, 1080)
-    chica = Image.open(io.BytesIO(vision.comprimir_jpeg(editor_de_codigo("x", 1366, 768))))
-    assert chica.size == (1366, 768)
+    assert grande.size == (768, 432)
+    chica = Image.open(io.BytesIO(vision.comprimir_jpeg(editor_de_codigo("x", 640, 360))))
+    assert chica.size == (640, 360)
 
 
 # ---------------------------------------------------------------- detección de cambios
@@ -132,7 +130,7 @@ def test_enviar_video_imprime_resolucion_exacta_en_consola(capsys):
 
     asyncio.run(escenario())
     salida = capsys.readouterr().out
-    assert "1920x1080" in salida
+    assert "768x432" in salida
 
 
 

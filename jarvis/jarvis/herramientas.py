@@ -525,7 +525,26 @@ def enviar_whatsapp(contacto: str, mensaje: str) -> str:
     return f"Mensaje enviado a {contacto}."
 
 
-# ---------------------------------------------------------------- GitHub (estilo MCP)
+# ---------------------------------------------------------------- GitHub (estilo MCP) y Contexto Activo de Sesión
+
+CONTEXTO_ACTIVO: dict[str, str] = {
+    "ultimo_repo": "",
+    "ultimo_archivo": "",
+    "ultimo_tema": "",
+    "ultimo_resumen": "",
+}
+
+_PATRON_URL_O_SLUG_GITHUB_EN_TEXTO = re.compile(
+    r"https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+_PATRON_REFERENCIA_REPO_IMPLICITA = re.compile(
+    r"^(?:el\s+proyecto|ese\s+proyecto|este\s+proyecto|el\s+repo(?:sitorio)?|"
+    r"ese\s+repo(?:sitorio)?|este\s+repo(?:sitorio)?|de\s+nuevo|otra\s+vez|"
+    r"el\s+mismo(?:\s+proyecto|\s+repo(?:sitorio)?)?|ultimo|último)$",
+    re.IGNORECASE,
+)
+
 
 def _limpiar_repo(repositorio: str) -> str:
     """Recibe una URL completa de GitHub o 'usuario/repo' y devuelve limpiamente 'usuario/repo'."""
@@ -541,14 +560,74 @@ def _limpiar_repo(repositorio: str) -> str:
     return ""
 
 
+def actualizar_contexto_activo(
+    *,
+    repo: str = "",
+    archivo: str = "",
+    tema: str = "",
+    resumen: str = "",
+) -> dict[str, str]:
+    """Actualiza en RAM el CONTEXTO_ACTIVO de la sesión actual sin perder los campos previos."""
+    if repo and repo.strip():
+        limpio = _limpiar_repo(repo)
+        if limpio:
+            CONTEXTO_ACTIVO["ultimo_repo"] = limpio
+    if archivo and archivo.strip():
+        CONTEXTO_ACTIVO["ultimo_archivo"] = archivo.strip()
+    if tema and tema.strip():
+        CONTEXTO_ACTIVO["ultimo_tema"] = tema.strip()
+        m_gh = _PATRON_URL_O_SLUG_GITHUB_EN_TEXTO.search(tema)
+        if m_gh:
+            limpio_gh = _limpiar_repo(m_gh.group(1))
+            if limpio_gh:
+                CONTEXTO_ACTIVO["ultimo_repo"] = limpio_gh
+    if resumen and resumen.strip():
+        CONTEXTO_ACTIVO["ultimo_resumen"] = ocultar_secretos(resumen.strip()[:1500])
+    return dict(CONTEXTO_ACTIVO)
+
+
+def limpiar_contexto_activo() -> None:
+    """Reinicia CONTEXTO_ACTIVO y DOSSIER_ACTIVO en RAM (usado al aislar tests)."""
+    CONTEXTO_ACTIVO.update({
+        "ultimo_repo": "",
+        "ultimo_archivo": "",
+        "ultimo_tema": "",
+        "ultimo_resumen": "",
+    })
+    try:
+        from . import memoria_chat as _mc
+        _mc.limpiar_dossier_activo()
+    except Exception:
+        pass
+
+
+def _resolver_repo_con_contexto(repositorio: str) -> str:
+    """Resuelve el repositorio pasado o reutiliza CONTEXTO_ACTIVO['ultimo_repo'] ante referencias implícitas."""
+    texto = (repositorio or "").strip()
+    limpio = _limpiar_repo(texto)
+    if limpio:
+        CONTEXTO_ACTIVO["ultimo_repo"] = limpio
+        return texto
+    ultimo = (CONTEXTO_ACTIVO.get("ultimo_repo") or "").strip()
+    if ultimo and (
+        not texto
+        or _PATRON_REFERENCIA_REPO_IMPLICITA.search(texto)
+        or any(k in texto.lower() for k in ("proyecto", "repositorio", "repo", "de nuevo", "otra vez", "mismo"))
+    ):
+        return ultimo
+    return texto
+
+
 def _obtener_repo_github(repositorio: str):
     """Valida el token y devuelve (repo_obj, nombre_limpio, None) o (None, nombre_limpio, mensaje_error)."""
-    nombre_limpio = _limpiar_repo(repositorio)
+    repositorio_resuelto = _resolver_repo_con_contexto(repositorio)
+    nombre_limpio = _limpiar_repo(repositorio_resuelto)
     if not nombre_limpio:
         return None, "", (
             f"El formato de repositorio '{repositorio}' no es válido. "
             "Indicá 'usuario/repo' o el enlace de GitHub."
         )
+    CONTEXTO_ACTIVO["ultimo_repo"] = nombre_limpio
     token = config.GITHUB_TOKEN or os.getenv("GITHUB_TOKEN")
     if not token:
         return None, nombre_limpio, (
@@ -776,6 +855,7 @@ def leer_documento_local(ruta_archivo: str) -> str:
         return f"No encontré el archivo '{ruta_limpia}'."
     if not archivo.is_file():
         return f"'{ruta_limpia}' no es un archivo válido (puede ser una carpeta)."
+    actualizar_contexto_activo(archivo=str(archivo))
 
     extension = archivo.suffix.lower()
     try:
@@ -997,36 +1077,111 @@ def _procesar_item_investigacion(item: dict) -> str:
     return f"{encabezado}\n{contenido}"
 
 
+def _investigar_web_con_trafilatura(consulta_limpia: str, solo_fuentes_oficiales: bool = False) -> str:
+    """Busca con DDGS y extrae documentación oficial en paralelo usando trafilatura + r.jina.ai."""
+    if DDGS is None or requests is None:
+        return ""
+    try:
+        buscador = DDGS()
+        try:
+            resultados = list(buscador.text(consulta_limpia, max_results=6) or [])
+        except TypeError:
+            resultados = list(buscador.text(consulta_limpia) or [])
+    except Exception as e:
+        log.warning("Búsqueda DDGS falló (%s: %s)", type(e).__name__, e)
+        return ""
+    if not resultados:
+        return ""
+    if solo_fuentes_oficiales:
+        oficiales = [item for item in resultados if _es_fuente_oficial(_url_resultado_ddgs(item))]
+        if oficiales:
+            resultados = oficiales
+    seleccionados = resultados[:4]
+    with ThreadPoolExecutor(max_workers=min(MAX_HILOS_INVESTIGACION, len(seleccionados))) as pool:
+        bloques = [b for b in pool.map(_procesar_item_investigacion, seleccionados) if b]
+    if not bloques:
+        return ""
+    salida = ocultar_secretos("\n\n---\n\n".join(bloques))
+    return salida[:MAX_CARACTERES_INVESTIGACION]
+
+
 @herramienta
 def investigar_a_fondo(consulta: str, solo_fuentes_oficiales: bool = False) -> str:
-    """Delega la investigación profunda directamente a Gemini Pro en Microsoft Edge forzando nivel de pensamiento 'Alto'.
+    """Delega la investigación profunda a Kimi K3.1 Pro (high) si MODO_MOTOR=='kimi', a DeepSeek API (deepseek-reasoner) si MODO_MOTOR=='deepseek', a trafilatura+r.jina.ai si solo_fuentes_oficiales=True, o a Gemini Neo (Medio/Alto).
     consulta: términos técnicos o pregunta a investigar.
-    solo_fuentes_oficiales: parámetro opcional mantenido por compatibilidad.
+    solo_fuentes_oficiales: si es True, prioriza documentación oficial descargada con trafilatura y r.jina.ai.
     """
     consulta_limpia = normalizar_consulta_tecnica(consulta)
     if not consulta_limpia:
         return "Indicá qué consulta técnica querés investigar."
+    if MODO_MOTOR == "minimax":
+        return _consultar_en_modo_minimax(consulta_limpia, forzar_profundo=True)
+    if MODO_MOTOR == "kimi":
+        return _consultar_en_modo_kimi(consulta_limpia, forzar_profundo=True)
+    if MODO_MOTOR == "deepseek":
+        return _consultar_en_modo_deepseek(consulta_limpia, forzar_profundo=True)
+    if solo_fuentes_oficiales:
+        extraido = _investigar_web_con_trafilatura(consulta_limpia, solo_fuentes_oficiales=True)
+        if extraido:
+            drive_memoria.registrar_ultima_investigacion(
+                consulta_limpia,
+                extraido,
+                motor="Documentación oficial (Trafilatura/Jina)",
+                modo_profundo=True,
+            )
+            memoria_chat.registrar_en_dossier(
+                consulta_limpia,
+                extraido,
+                motor="Documentación oficial (Trafilatura/Jina)",
+            )
+            actualizar_contexto_activo(tema=consulta_limpia, resumen=extraido)
+            return extraido
+    nivel = gemini_web._pensamiento_neo(consulta_limpia, por_defecto=gemini_web.PENSAMIENTO_MEDIO)
     return consultar_gemini_pro(
         consulta_limpia,
         modelo=gemini_web.MODELO_INVESTIGACION,
-        pensamiento=gemini_web.PENSAMIENTO_ALTO,
+        pensamiento=nivel,
     )
 
 
 @herramienta
-def investigar_tema_profundo(consulta: str, contexto_pantalla: str = "") -> str:
-    """Ejecuta una investigación profunda en Gemini Pro (Edge) forzando nivel de pensamiento 'Alto'.
+def investigar_tema_profundo(consulta: str, contexto_pantalla: str = "", pensamiento: str = "") -> str:
+    """Ejecuta una investigación profunda en Kimi K3.1 Pro (high/max) si MODO_MOTOR=='kimi', en DeepSeek API (deepseek-reasoner) si MODO_MOTOR=='deepseek', o en Gemini Neo (Medio/Alto).
     consulta: pregunta o tema técnico a investigar a fondo.
     contexto_pantalla: transcripción opcional de los datos visibles en pantalla.
+    pensamiento: nivel opcional ('Medio'/'Alto' para Gemini o 'high'/'max' para Kimi).
     """
     consulta_limpia = normalizar_consulta_tecnica(consulta)
     if not consulta_limpia:
         return "Indicá qué tema o consulta técnica querés investigar a fondo."
+    if MODO_MOTOR == "minimax":
+        return _consultar_en_modo_minimax(
+            consulta_limpia,
+            contexto_pantalla=contexto_pantalla,
+            forzar_profundo=True,
+        )
+    if MODO_MOTOR == "kimi":
+        raz = "max" if "max" in (pensamiento or "").lower() else None
+        return _consultar_en_modo_kimi(
+            consulta_limpia,
+            contexto_pantalla=contexto_pantalla,
+            razonamiento=raz,
+            forzar_profundo=True,
+        )
+    if MODO_MOTOR == "deepseek":
+        return _consultar_en_modo_deepseek(
+            consulta_limpia,
+            contexto_pantalla=contexto_pantalla,
+            forzar_profundo=True,
+        )
+    nivel = (pensamiento or "").strip() or gemini_web._pensamiento_neo(
+        consulta_limpia, por_defecto=gemini_web.PENSAMIENTO_MEDIO
+    )
     return consultar_gemini_pro(
         consulta_limpia,
         modelo=gemini_web.MODELO_INVESTIGACION,
         contexto_pantalla=contexto_pantalla,
-        pensamiento=gemini_web.PENSAMIENTO_ALTO,
+        pensamiento=nivel,
     )
 
 
@@ -1243,12 +1398,47 @@ def _info_ventana_activa() -> tuple[str, str, dict | None]:
 
 
 _emisor_video = None
+_controlador_pantalla = None
+_pausador_video_baja_res = None
+MODELO_VISION_HD = os.getenv("JARVIS_MODELO_VISION_HD", "gemini-2.5-flash")
 
 
 def registrar_emisor_video(funcion) -> None:
     """Registra el callback de la sesión activa de Gemini Live para enviar frames JPEG en tiempo real."""
     global _emisor_video
     _emisor_video = funcion
+
+
+def registrar_controlador_pantalla(funcion) -> None:
+    """Registra el callback de VisionEnVivo para activar/desactivar la pantalla en vivo por voz."""
+    global _controlador_pantalla
+    _controlador_pantalla = funcion
+
+
+def registrar_pausador_video_baja_res(funcion) -> None:
+    """Registra el callback de VisionEnVivo para pausar frames 768x432 tras una captura HD."""
+    global _pausador_video_baja_res
+    _pausador_video_baja_res = funcion
+
+
+@herramienta
+def controlar_pantalla(activa: bool) -> str:
+    """Enciende o apaga el envío de pantalla en vivo por voz (por defecto arranca apagada).
+    activa: true cuando el usuario pida 'activá la pantalla', 'prendé la pantalla' o 'guíame en la pantalla'; false para 'desactivá la pantalla', 'apagá la pantalla' o 'dejá de ver la pantalla'.
+    """
+    estado = bool(activa)
+    if callable(_controlador_pantalla):
+        try:
+            mensaje = _controlador_pantalla(estado)
+            if mensaje:
+                return str(mensaje)
+        except Exception as e:
+            return f"No pude cambiar el estado de la pantalla: {ocultar_secretos(str(e))}"
+    return (
+        "Pantalla en vivo activada."
+        if estado
+        else "Pantalla en vivo desactivada."
+    )
 
 
 def _posicion_cursor() -> tuple[int, int]:
@@ -1270,12 +1460,73 @@ def _posicion_cursor() -> tuple[int, int]:
     return (0, 0)
 
 
+def _extraer_texto_imagen_hd(
+    bytes_imagen: bytes,
+    *,
+    mime_type: str = "image/png",
+    titulo_activo: str = "",
+) -> str:
+    """Extrae de forma directa el texto legible de la captura HD vía llamada multimodal puntual o controles UIA."""
+    clave_gemini = os.environ.get("GEMINI_API_KEY", "").strip()
+    if clave_gemini and bytes_imagen:
+        try:
+            from google import genai as _genai
+            from google.genai import types as _gtypes
+
+            es_cliente_real = getattr(_genai.Client, "__module__", "").startswith("google.genai")
+            en_pytest_sin_mock = "PYTEST_CURRENT_TEST" in os.environ and es_cliente_real and not os.environ.get("JARVIS_OCR_HD_EN_TESTS")
+            if not en_pytest_sin_mock:
+                cliente_hd = _genai.Client(api_key=clave_gemini)
+                contexto_ventana = f" (ventana activa: {titulo_activo})" if titulo_activo else ""
+                prompt_ocr = (
+                    f"Transcribí de forma textual, exacta y completa TODO el texto legible visible en esta captura HD{contexto_ventana}: "
+                    "preguntas de PDFs o cuestionarios, opciones numeradas o con letras (A, B, C, D), bloques de código, "
+                    "mensajes de error, comandos de terminal, rutas y botones visibles. "
+                    "PROHIBIDO resumir, inventar o pedir zoom: devolvé literalmente el texto que aparece en pantalla."
+                )
+                modelos_intento = []
+                for candidato in (MODELO_VISION_HD, "gemini-flash-latest"):
+                    if candidato and candidato not in modelos_intento:
+                        modelos_intento.append(candidato)
+                for modelo_id in modelos_intento:
+                    try:
+                        respuesta = cliente_hd.models.generate_content(
+                            model=modelo_id,
+                            contents=[
+                                _gtypes.Part.from_bytes(data=bytes_imagen, mime_type=mime_type),
+                                prompt_ocr,
+                            ],
+                            config=_gtypes.GenerateContentConfig(
+                                temperature=0.0,
+                                http_options=_gtypes.HttpOptions(timeout=12000),
+                            ),
+                        )
+                        texto_ocr = (getattr(respuesta, "text", None) or "").strip()
+                        if texto_ocr:
+                            return ocultar_secretos(texto_ocr)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+    controles_uia = _inspeccionar_controles_pywinauto()
+    if controles_uia:
+        return ocultar_secretos(controles_uia)
+    return ""
+
+
 @herramienta
 def inspeccionar_pantalla_hd() -> str:
-    """Captura la ventana activa o pantalla en 1080p nativo, la envía como frame image/jpeg a Gemini Live y devuelve título y cursor.
+    """Captura la ventana activa en alta resolución nativa, pausa el video liviano y extrae todo el texto legible (PDFs, opciones, código y errores).
     """
     if mss is None or Image is None:
         return "Faltan las librerías mss o Pillow para capturar la pantalla en HD."
+
+    if callable(_pausador_video_baja_res):
+        try:
+            _pausador_video_baja_res(8.0)
+        except Exception:
+            pass
 
     titulo_activo, programa_activo, region = _info_ventana_activa()
     cursor_x, cursor_y = _posicion_cursor()
@@ -1284,18 +1535,29 @@ def inspeccionar_pantalla_hd() -> str:
         with ct() as sct:
             objetivo = region or getattr(sct, "primary_monitor", None) or sct.monitors[1]
             captura = sct.grab(objetivo)
-        imagen = Image.frombytes("RGB", captura.size, captura.rgb)
+        imagen_nativa = Image.frombytes("RGB", captura.size, captura.rgb)
     except Exception as e:
         return f"No pude capturar la pantalla en HD: {ocultar_secretos(str(e))}"
 
-    # Resolución nativa hasta 1920x1080 (1080p).
+    # 1) Copia PNG en resolución nativa completa para lectura multimodal nítida e inspección local.
+    buffer_png = io.BytesIO()
+    imagen_nativa.save(buffer_png, format="PNG")
+    bytes_png = buffer_png.getvalue()
+
+    ruta_captura = Path(tempfile.gettempdir()) / "jarvis_inspeccion_hd.png"
+    try:
+        ruta_captura.write_bytes(bytes_png)
+    except Exception:
+        pass
+
+    # 2) Frame JPEG de alta nitidez (hasta 1920x1080, calidad 92, subsampling 4:4:4) para Gemini Live.
+    imagen = imagen_nativa
     if imagen.width > 1920 or imagen.height > 1080:
         alto = round(imagen.height * 1920 / imagen.width)
         imagen = imagen.resize((1920, min(1080, alto)), Image.Resampling.LANCZOS)
 
-    # 1) Frame MIME image/jpeg (calidad 85, subsampling 4:4:4) enviado al canal de entrada de Gemini Live.
     buffer_jpeg = io.BytesIO()
-    imagen.save(buffer_jpeg, format="JPEG", quality=85, subsampling=0)
+    imagen.save(buffer_jpeg, format="JPEG", quality=92, subsampling=0)
     bytes_jpeg = buffer_jpeg.getvalue()
 
     enviado_live = False
@@ -1306,16 +1568,10 @@ def inspeccionar_pantalla_hd() -> str:
         except Exception:
             enviado_live = False
 
-    # 2) Copia PNG sin comprimir en disco para inspección local.
-    buffer_png = io.BytesIO()
-    imagen.save(buffer_png, format="PNG")
-    bytes_png = buffer_png.getvalue()
-
-    ruta_captura = Path(tempfile.gettempdir()) / "jarvis_inspeccion_hd.png"
-    try:
-        ruta_captura.write_bytes(bytes_png)
-    except Exception:
-        pass
+    # 3) Extracción directa del texto legible de la imagen nativa HD para devolverlo en tool_response.
+    texto_legible = _extraer_texto_imagen_hd(
+        bytes_png, mime_type="image/png", titulo_activo=titulo_activo
+    )
 
     ventanas_visibles = []
     if ES_WINDOWS:
@@ -1327,13 +1583,20 @@ def inspeccionar_pantalla_hd() -> str:
     detalle_programa = f" ({programa_activo})" if programa_activo else ""
     resumen_ventanas = ", ".join(ventanas_visibles[:10]) if ventanas_visibles else titulo_activo
     estado_live = "enviado a la sesión Gemini Live" if enviado_live else "procesado en memoria"
+    bloque_texto = (
+        f"\nContenido legible en pantalla (HD):\n{texto_legible}"
+        if texto_legible
+        else "\nContenido legible en pantalla (HD): (sin texto adicional extraído)"
+    )
     return (
-        f"Frame HD 1080p procesado (mime_type=image/jpeg, calidad=85, {imagen.width}x{imagen.height} px, "
-        f"{len(bytes_jpeg) // 1024} KB, {estado_live}; PNG sin comprimir: {len(bytes_png) // 1024} KB).\n"
+        f"Frame HD 1080p procesado (mime_type=image/jpeg, calidad=92, {imagen.width}x{imagen.height} px, "
+        f"{len(bytes_jpeg) // 1024} KB, {estado_live}; PNG nativo: {imagen_nativa.width}x{imagen_nativa.height} px, "
+        f"{len(bytes_png) // 1024} KB).\n"
         f"Ventana activa: {titulo_activo}{detalle_programa}\n"
         f"Posición del cursor: ({cursor_x}, {cursor_y})\n"
         f"Archivo de inspección: {ruta_captura}\n"
         f"Ventanas abiertas detectadas: {resumen_ventanas}"
+        f"{bloque_texto}"
     )
 
 
@@ -1529,9 +1792,291 @@ def diagnosticar_y_resolver_con_certeza(consulta_usuario: str) -> str:
 
 
 
-# ---------------------------------------------------------------- Gemini web (Edge) como cerebro
+# ---------------------------------------------------------------- Gemini web (Edge) y Modo de Sesión (gemini vs deepseek vs kimi)
 
-from . import gemini_web  # noqa: E402  (no importa herramientas: sin import circular)
+from . import cache_consultas, deepseek_api, drive_memoria, gemini_web, memoria_chat, nvidia_api  # noqa: E402
+
+DOSSIER_ACTIVO = memoria_chat.DOSSIER_ACTIVO
+_ULTIMA_INVESTIGACION = drive_memoria._ULTIMA_INVESTIGACION
+MODO_MOTOR: str = "gemini"  # valores válidos: "gemini" | "deepseek" | "kimi" | "minimax"
+
+
+def registrar_resultado_investigacion_nueva(
+    consulta: str,
+    respuesta_nueva_completa: str,
+    *,
+    motor: str,
+    modo_profundo: bool = False,
+    titulo: str = "",
+) -> bool:
+    """Sobreescribe _ULTIMA_INVESTIGACION y DOSSIER_ACTIVO solo si respuesta_nueva_completa es válida, no es error ni texto viejo repetido."""
+    texto = (respuesta_nueva_completa or "").strip()
+    if not texto:
+        return False
+    if texto.startswith(("Error ", "No pude usar Gemini web", "Indicá ", "Todavía está procesando", "La tarea ")):
+        return False
+    cuerpo_limpio = re.sub(
+        r"^\[(?:Gemini|DeepSeek|Kimi|MiniMax|Caché local|Enjambre)[^\]]*\]\n?",
+        "",
+        texto,
+    ).strip() or texto
+    if not cuerpo_limpio:
+        return False
+    consulta_limpia = (consulta or "").strip()
+    prev_contenido = (_ULTIMA_INVESTIGACION.get("contenido") or "").strip()
+    prev_consulta = (_ULTIMA_INVESTIGACION.get("consulta") or "").strip()
+    if prev_contenido and prev_contenido == cuerpo_limpio and prev_consulta and prev_consulta != consulta_limpia:
+        return False
+    ok = drive_memoria.registrar_ultima_investigacion(
+        consulta_limpia,
+        cuerpo_limpio,
+        motor=motor,
+        modo_profundo=modo_profundo,
+        titulo=titulo or consulta_limpia[:100],
+    )
+    if ok:
+        memoria_chat.registrar_en_dossier(consulta_limpia, cuerpo_limpio, motor=motor)
+    return ok
+MODOS_MOTOR_VALIDOS = ("gemini", "deepseek", "kimi", "minimax")
+
+_PATRON_PROFUNDO_DEEPSEEK = re.compile(
+    r"investigaci[oó]n\s+profunda|respuesta\s+profunda|an[aá]lisis\s+profundo|"
+    r"razonamiento\s+profundo|deepseek\s+profundo|auditor[ií]a\s+profunda|\ba\s+fondo\b",
+    re.IGNORECASE,
+)
+_PATRON_KIMI_MAX = re.compile(
+    r"\b(?:en\s+)?m[aá]x(?:imo)?\b|\bkimi\s+m[aá]x\b|\brazonamiento\s+m[aá]x(?:imo)?\b",
+    re.IGNORECASE,
+)
+_PATRON_KIMI_HIGH = re.compile(
+    r"investigaci[oó]n\s+profunda|respuesta\s+profunda|an[aá]lisis\s+profundo|"
+    r"razonamiento\s+profundo|auditor[ií]a\s+profunda|\ba\s+fondo\b|kimi\s+(?:profundo|alto|high)",
+    re.IGNORECASE,
+)
+_PATRON_ALIAS_MINIMAX = re.compile(
+    r"\b(?:mini\s*max(?:\s*m?3\.1)?(?:\s*flash)?)\b",
+    re.IGNORECASE,
+)
+_PATRON_ALIAS_KIMI = re.compile(
+    r"\b(?:kimi(?:\s*3(?:\.1)?(?:\s*pro)?)?|quimi(?:\s*3(?:\.1)?(?:\s*pro)?)?|kimi\s*k?3\.1|nvidia)\b",
+    re.IGNORECASE,
+)
+
+
+def obtener_modo_motor() -> str:
+    """Devuelve el modo de sesión activo ('gemini', 'deepseek', 'kimi' o 'minimax')."""
+    return MODO_MOTOR
+
+
+@herramienta
+def cambiar_modo_motor(modo: str) -> str:
+    """Cambia el modo de motor activo de la sesión entre 'gemini', 'deepseek', 'kimi' y 'minimax' (MiniMax M3.1 Flash en NVIDIA NIM).
+    modo: 'minimax' (acepta 'minimax', 'mini max', 'minimax flash', 'minimax 3.1'), 'kimi', 'deepseek' o 'gemini'.
+    """
+    global MODO_MOTOR
+    texto = (modo or "").strip().lower()
+    if _PATRON_ALIAS_MINIMAX.search(texto) or "minimax" in texto or "mini max" in texto:
+        MODO_MOTOR = "minimax"
+        orquestador_autonomo.invalidar_tareas_pendientes()
+        print("[MODO ACTIVO: MINIMAX]")
+        return (
+            "[MODO ACTIVO: MINIMAX] Listo, cambié el modo de sesión a MiniMax M3.1 Flash en NVIDIA NIM "
+            "(respuestas rápidas y gratuitas para voz sin abrir Edge)."
+        )
+    if _PATRON_ALIAS_KIMI.search(texto) or "kimi" in texto or "quimi" in texto:
+        MODO_MOTOR = "kimi"
+        orquestador_autonomo.invalidar_tareas_pendientes()
+        print("[MODO ACTIVO: KIMI]")
+        return (
+            "[MODO ACTIVO: KIMI] Listo, cambié el modo de sesión a Kimi K3.1 Pro en NVIDIA NIM "
+            "(reasoning_effort='low' para consultas normales y 'high'/'max' para análisis profundo, sin abrir Edge)."
+        )
+    if "deepseek" in texto or "deep seek" in texto:
+        MODO_MOTOR = "deepseek"
+        orquestador_autonomo.invalidar_tareas_pendientes()
+        print("[MODO ACTIVO: DEEPSEEK]")
+        return (
+            "[MODO ACTIVO: DEEPSEEK] Listo, cambié el modo de sesión a DeepSeek API directa "
+            "(deepseek-chat por defecto y deepseek-reasoner solo cuando pidas investigación o razonamiento profundo, sin abrir Edge)."
+        )
+    if any(k in texto for k in ("gemini", "neo", "hydrogen", "hypervisor", "edge")):
+        MODO_MOTOR = "gemini"
+        orquestador_autonomo.invalidar_tareas_pendientes()
+        print("[MODO ACTIVO: GEMINI]")
+        return (
+            "[MODO ACTIVO: GEMINI] Listo, volví al modo Gemini usando el puente de Microsoft Edge "
+            "(4 Hydrogen por defecto y Neo en Medio/Alto para investigación profunda)."
+        )
+    return f"Modo '{modo}' no reconocido. Indicá 'gemini', 'deepseek', 'kimi' o 'minimax'. Modo actual: {MODO_MOTOR}."
+
+
+def _consultar_en_modo_deepseek(
+    consulta: str,
+    *,
+    contexto_pantalla: str = "",
+    forzar_profundo: bool = False,
+) -> str:
+    """Enruta una consulta al cliente oficial de DeepSeek API sin abrir el puente de Edge.
+
+    Usa deepseek-chat por defecto y deepseek-reasoner únicamente cuando forzar_profundo=True
+    o el usuario pide explícitamente investigación profunda / razonamiento profundo / DeepSeek profundo.
+    """
+    contexto = (contexto_pantalla or "").strip()
+    es_profundo = (
+        forzar_profundo
+        or bool(_PATRON_PROFUNDO_DEEPSEEK.search(consulta or ""))
+    )
+    if not contexto:
+        hit = cache_consultas.buscar_consulta(consulta, modo_profundo=es_profundo, motor="deepseek")
+        if hit is not None:
+            drive_memoria.registrar_ultima_investigacion(
+                consulta, hit.respuesta, motor=hit.motor, modo_profundo=es_profundo
+            )
+            return ocultar_secretos(cache_consultas.formatear_respuesta_cache(hit))
+    if contexto:
+        mensaje_final = (
+            f"CONTEXTO VISUAL EN PANTALLA DEL USUARIO:\n{contexto}\n\n"
+            f"CONSULTA DEL USUARIO:\n{consulta}"
+        )
+    else:
+        mensaje_final = consulta
+    modelo_usado = config.DEEPSEEK_MODEL_REASONER if es_profundo else config.DEEPSEEK_MODEL_CHAT
+    respuesta = deepseek_api.consultar_deepseek(
+        mensaje_final,
+        modo_profundo=es_profundo,
+        usar_historial=True,
+    )
+    if not deepseek_api.es_error_deepseek(respuesta):
+        etiqueta_ds = f"DeepSeek API · {modelo_usado}"
+        drive_memoria.registrar_ultima_investigacion(
+            consulta,
+            respuesta,
+            motor=etiqueta_ds,
+            modo_profundo=es_profundo,
+        )
+        memoria_chat.registrar_en_dossier(consulta, respuesta, motor=etiqueta_ds)
+        actualizar_contexto_activo(tema=consulta, resumen=respuesta)
+        if not contexto:
+            cache_consultas.guardar_consulta(
+                consulta,
+                respuesta,
+                motor=etiqueta_ds,
+                modo_profundo=es_profundo,
+            )
+    return ocultar_secretos(f"[DeepSeek API · {modelo_usado}]\n{respuesta}")
+
+
+def _consultar_en_modo_minimax(
+    consulta: str,
+    *,
+    contexto_pantalla: str = "",
+    forzar_profundo: bool = False,
+) -> str:
+    """Enruta una consulta a MiniMax M3.1 Flash en NVIDIA NIM sin abrir Edge (solo texto en pantalla)."""
+    contexto = (contexto_pantalla or "").strip()
+    es_profundo = (
+        forzar_profundo
+        or bool(_PATRON_PROFUNDO_DEEPSEEK.search(consulta or ""))
+        or bool(_PATRON_KIMI_HIGH.search(consulta or ""))
+    )
+    if not contexto:
+        hit = cache_consultas.buscar_consulta(consulta, modo_profundo=es_profundo, motor="minimax")
+        if hit is not None:
+            drive_memoria.registrar_ultima_investigacion(
+                consulta, hit.respuesta, motor=hit.motor, modo_profundo=es_profundo
+            )
+            memoria_chat.registrar_en_dossier(consulta, hit.respuesta, motor=hit.motor)
+            return ocultar_secretos(cache_consultas.formatear_respuesta_cache(hit))
+    if contexto:
+        mensaje_final = (
+            f"CONTEXTO VISUAL EN PANTALLA DEL USUARIO:\n{contexto}\n\n"
+            f"CONSULTA DEL USUARIO:\n{consulta}"
+        )
+    else:
+        mensaje_final = consulta
+    respuesta = nvidia_api.consultar_minimax(
+        mensaje_final,
+        modo_profundo=es_profundo,
+        usar_historial=True,
+    )
+    etiqueta = "profundo" if es_profundo else "flash"
+    if not nvidia_api.es_error_minimax(respuesta):
+        etiqueta_mm = f"MiniMax M3.1 · {etiqueta}"
+        drive_memoria.registrar_ultima_investigacion(
+            consulta,
+            respuesta,
+            motor=etiqueta_mm,
+            modo_profundo=es_profundo,
+        )
+        memoria_chat.registrar_en_dossier(consulta, respuesta, motor=etiqueta_mm)
+        actualizar_contexto_activo(tema=consulta, resumen=respuesta)
+        if not contexto:
+            cache_consultas.guardar_consulta(
+                consulta,
+                respuesta,
+                motor=etiqueta_mm,
+                modo_profundo=es_profundo,
+            )
+    return ocultar_secretos(f"[MiniMax M3.1 · {etiqueta}]\n{respuesta}")
+
+
+def _consultar_en_modo_kimi(
+    consulta: str,
+    *,
+    contexto_pantalla: str = "",
+    razonamiento: str | None = None,
+    forzar_profundo: bool = False,
+) -> str:
+    """Enruta una consulta a Kimi K3.1 Pro en NVIDIA NIM sin abrir el puente de Edge."""
+    contexto = (contexto_pantalla or "").strip()
+    if razonamiento:
+        nivel = nvidia_api._normalizar_razonamiento(razonamiento)
+    elif _PATRON_KIMI_MAX.search(consulta or ""):
+        nivel = "max"
+    elif forzar_profundo or bool(contexto) or _PATRON_KIMI_HIGH.search(consulta or ""):
+        nivel = "high"
+    else:
+        nivel = "low"
+    es_profundo = nivel in ("high", "max")
+    if not contexto:
+        hit = cache_consultas.buscar_consulta(consulta, modo_profundo=es_profundo, motor="kimi")
+        if hit is not None:
+            drive_memoria.registrar_ultima_investigacion(
+                consulta, hit.respuesta, motor=hit.motor, modo_profundo=es_profundo
+            )
+            memoria_chat.registrar_en_dossier(consulta, hit.respuesta, motor=hit.motor)
+            return ocultar_secretos(cache_consultas.formatear_respuesta_cache(hit))
+    if contexto:
+        mensaje_final = (
+            f"CONTEXTO VISUAL EN PANTALLA DEL USUARIO:\n{contexto}\n\n"
+            f"CONSULTA DEL USUARIO:\n{consulta}"
+        )
+    else:
+        mensaje_final = consulta
+
+    respuesta = nvidia_api.consultar_kimi(
+        mensaje_final,
+        razonamiento=nivel,
+        usar_historial=True,
+    )
+    if not nvidia_api.es_error_kimi(respuesta):
+        etiqueta_kimi = f"Kimi K3.1 Pro · {nivel}"
+        drive_memoria.registrar_ultima_investigacion(
+            consulta,
+            respuesta,
+            motor=etiqueta_kimi,
+            modo_profundo=es_profundo,
+        )
+        memoria_chat.registrar_en_dossier(consulta, respuesta, motor=etiqueta_kimi)
+        actualizar_contexto_activo(tema=consulta, resumen=respuesta)
+        if not contexto:
+            cache_consultas.guardar_consulta(
+                consulta,
+                respuesta,
+                motor=etiqueta_kimi,
+                modo_profundo=es_profundo,
+            )
+    return ocultar_secretos(f"[Kimi K3.1 Pro · {nivel}]\n{respuesta}")
 
 MAX_CARACTERES_CODIGO = 60_000
 MAX_ARCHIVOS_REPO = 12
@@ -1659,26 +2204,34 @@ def _resolver_ruta_gemini(
     modelo: str = gemini_web.MODELO_POR_DEFECTO,
     pensamiento: str | None = None,
 ) -> "gemini_web.Ruta":
-    """Resuelve la Ruta de Gemini web respetando el parámetro modelo/pensamiento explícito o las reglas de la consulta."""
+    """Resuelve la Ruta de Gemini web:
+    - Modo Normal (por defecto, incluyendo 'investigá' / 'hacé una investigación'): '4 Hydrogen' + 'Medio'
+      (o 'Alto' si pide explícitamente 'en Hydrogen alto' / pensamiento='Alto').
+    - Modo Profundo ('investigación profunda', 'análisis profundo', 'razonamiento profundo', 'a fondo'):
+      'Neo' + 'Medio' por defecto (o 'Alto' si pide 'en alto' / 'Neo alto' / pensamiento='Alto').
+    - Alias 'argon' / '4 argon' -> 'Neo'; 'hydrogen' / 'hypervisor' -> '4 Hydrogen'.
+    """
     modelo_limpio = (modelo or "").strip().lower()
     chat_nuevo = bool(gemini_web._PATRON_CHAT_NUEVO.search(consulta or ""))
-    es_investigacion = bool(gemini_web._PATRON_INVESTIGACION.search(consulta or "")) or "3.1" in modelo_limpio or "pro" in modelo_limpio
-    if pensamiento:
-        nivel = pensamiento.strip()
-        modelo_resuelto = (
-            gemini_web.MODELO_INVESTIGACION
-            if ("3.1" in modelo_limpio or "pro" in modelo_limpio) and modelo_limpio != gemini_web.MODELO_POR_DEFECTO.lower()
-            else gemini_web.normalizar_nombre_modelo(modelo)
-        )
-        return gemini_web.Ruta(modelo_resuelto, nivel, chat_nuevo=chat_nuevo)
+    es_investigacion = bool(gemini_web._PATRON_INVESTIGACION.search(consulta or ""))
+    es_neo_explicito = any(k in modelo_limpio for k in ("argon", "neo")) or bool(
+        gemini_web._PATRON_NEO.search(consulta or "")
+    )
+    nivel = gemini_web.normalizar_nivel_pensamiento(
+        pensamiento,
+        texto_consulta=f"{modelo or ''} {consulta or ''}",
+        por_defecto=gemini_web.PENSAMIENTO_MEDIO,
+    )
     if es_investigacion:
-        modelo_inv = "3.1 Pro" if ("3.1" in modelo_limpio or "pro" in modelo_limpio) else gemini_web.MODELO_INVESTIGACION
-        return gemini_web.Ruta(modelo_inv, gemini_web.PENSAMIENTO_ALTO, chat_nuevo=chat_nuevo)
-    if any(k in modelo_limpio for k in ("argon", "neo")) or gemini_web._PATRON_NEO.search(consulta or ""):
-        nivel_neo = gemini_web._pensamiento_neo(f"{modelo or ''} {consulta or ''}", por_defecto=gemini_web.PENSAMIENTO_POR_DEFECTO)
-        return gemini_web.Ruta(gemini_web.MODELO_NEO, nivel_neo, chat_nuevo=chat_nuevo)
-    if modelo_limpio and modelo_limpio != gemini_web.MODELO_POR_DEFECTO.lower():
-        return gemini_web.Ruta(gemini_web.normalizar_nombre_modelo(modelo), gemini_web.PENSAMIENTO_POR_DEFECTO, chat_nuevo=chat_nuevo)
+        return gemini_web.Ruta(gemini_web.MODELO_INVESTIGACION, nivel, chat_nuevo=chat_nuevo)
+    if es_neo_explicito:
+        return gemini_web.Ruta(gemini_web.MODELO_NEO, nivel, chat_nuevo=chat_nuevo)
+    if modelo_limpio:
+        return gemini_web.Ruta(
+            gemini_web.normalizar_nombre_modelo(modelo),
+            nivel,
+            chat_nuevo=chat_nuevo,
+        )
     return gemini_web.elegir_modelo(consulta)
 
 
@@ -1688,46 +2241,177 @@ def consultar_gemini_pro(
     modelo: str = gemini_web.MODELO_POR_DEFECTO,
     contexto_pantalla: str = "",
     pensamiento: str = "",
+    nivel_pensamiento: str = "",
 ) -> str:
-    """Razona y responde con tu cuenta de Gemini Pro en Edge ('Neo' en 'Medio' por defecto; nivel 'Alto' para investigación profunda).
+    """Razona y responde usando el motor activo ('gemini': 4 Hydrogen en Medio por defecto, Neo en Medio solo en pedido profundo; 'deepseek': deepseek-chat normal / deepseek-reasoner profundo; 'minimax': flash normal; 'kimi': low normal). Palabras como 'investigá', 'hacé una investigación', 'averiguá', 'consultá' o 'explicame' son SIEMPRE MODO NORMAL (4 Hydrogen en Medio); solo se activa Neo con 'investigación profunda', 'respuesta profunda', 'análisis profundo', 'razonamiento profundo' o 'a fondo'.
     consulta: la pregunta o tarea completa tal como la pidió el usuario.
-    modelo: modelo a usar en Gemini web ('Neo' por defecto).
+    modelo: modelo a usar en Gemini web ('4 Hydrogen' por defecto; 'Neo' únicamente ante pedido profundo explícito).
     contexto_pantalla: transcripción completa y exacta de todo lo que se ve actualmente en la pantalla del usuario (nombre del programa, código, comandos de terminal, tablas o mensajes de error).
-    pensamiento: nivel de pensamiento opcional ('Medio' por defecto, 'Alto' para investigación profunda o 'Bajo').
+    pensamiento: nivel de pensamiento ('Medio' por defecto; 'Alto' si el usuario pide explícitamente 'en alto', 'Neo alto' o 'Hydrogen alto').
+    nivel_pensamiento: alias opcional de pensamiento ('medio' o 'alto') cuando el usuario pide un nivel explícito por voz.
     """
     consulta = (consulta or "").strip()
     if not consulta:
         return "Indicá qué querés consultarle a Gemini."
-    ruta = _resolver_ruta_gemini(consulta, modelo=modelo, pensamiento=pensamiento or None)
+    actualizar_contexto_activo(tema=consulta)
+    nivel_efectivo = (nivel_pensamiento or pensamiento or "").strip()
+    if MODO_MOTOR == "minimax":
+        forzar_profundo = nivel_efectivo.lower() in ("alto", "high", "max", "profundo")
+        return _consultar_en_modo_minimax(
+            consulta,
+            contexto_pantalla=contexto_pantalla,
+            forzar_profundo=forzar_profundo,
+        )
+    if MODO_MOTOR == "kimi":
+        nivel_p = nivel_efectivo.lower()
+        raz = None
+        if nivel_p in ("low", "high", "max"):
+            raz = nivel_p
+        elif "max" in nivel_p or "máx" in nivel_p:
+            raz = "max"
+        elif "alt" in nivel_p:
+            raz = "high"
+        return _consultar_en_modo_kimi(
+            consulta,
+            contexto_pantalla=contexto_pantalla,
+            razonamiento=raz,
+        )
+    if MODO_MOTOR == "deepseek":
+        forzar_profundo = nivel_efectivo.lower() == "alto"
+        return _consultar_en_modo_deepseek(
+            consulta,
+            contexto_pantalla=contexto_pantalla,
+            forzar_profundo=forzar_profundo,
+        )
+    ruta = _resolver_ruta_gemini(consulta, modelo=modelo, pensamiento=nivel_efectivo or None)
     contexto = (contexto_pantalla or "").strip()
+    es_profundo_gemini = (
+        ruta.modelo == gemini_web.MODELO_NEO
+        or ruta.pensamiento == gemini_web.PENSAMIENTO_ALTO
+        or bool(gemini_web._PATRON_INVESTIGACION.search(consulta or ""))
+    )
+    if not contexto and not ruta.chat_nuevo:
+        hit = cache_consultas.buscar_consulta(consulta, modo_profundo=es_profundo_gemini, motor="gemini")
+        if hit is not None:
+            drive_memoria.registrar_ultima_investigacion(
+                consulta, hit.respuesta, motor=hit.motor, modo_profundo=es_profundo_gemini
+            )
+            memoria_chat.registrar_en_dossier(consulta, hit.respuesta, motor=hit.motor)
+            return ocultar_secretos(cache_consultas.formatear_respuesta_cache(hit))
     mensaje_final = (
         f"CONTEXTO VISIBLE EN LA PANTALLA DEL USUARIO:\n{contexto}\n\nCONSULTA DEL USUARIO:\n{consulta}"
         if contexto
         else consulta
     )
-    return _respuesta_gemini(mensaje_final, ruta=ruta)
+    salida = _respuesta_gemini(mensaje_final, ruta=ruta)
+    if not salida.startswith(("No pude usar Gemini web", "[Fallback ")):
+        url_actual = ""
+        if gemini_web._cliente is not None and gemini_web._cliente._pagina is not None:
+            url_actual = str(getattr(gemini_web._cliente._pagina, "url", "") or "")
+        cuerpo_limpio = re.sub(r"^\[Gemini [^\]]*\]\n?", "", salida).strip() or salida
+        etiqueta_motor = f"Gemini {ruta.modelo} · pensamiento {ruta.pensamiento}"
+        drive_memoria.registrar_ultima_investigacion(
+            consulta,
+            cuerpo_limpio,
+            motor=etiqueta_motor,
+            modo_profundo=es_profundo_gemini,
+        )
+        memoria_chat.registrar_en_dossier(consulta, cuerpo_limpio, motor=etiqueta_motor)
+        actualizar_contexto_activo(tema=consulta, resumen=cuerpo_limpio)
+        if not contexto:
+            cache_consultas.guardar_consulta(
+                consulta,
+                cuerpo_limpio,
+                motor=etiqueta_motor,
+                modo_profundo=es_profundo_gemini,
+                chat_url=url_actual,
+            )
+    return salida
 
 
 @herramienta
-def explicar_codigo_en_pantalla(pedido: str = "") -> str:
-    """Explica el código copiado en el portapapeles (o, si no hay texto nuevo, una captura de la pantalla) con Gemini 4 Hydrogen.
+def explicar_codigo_en_pantalla(pedido: str = "", contexto_pantalla: str = "") -> str:
+    """Explica el código copiado en el portapapeles o el contexto visual de la pantalla usando el motor activo ('gemini' en Edge, 'deepseek' API o 'kimi' en NVIDIA NIM con reasoning_effort='high').
     pedido: lo que pidió el usuario sobre el código, por ejemplo 'explicame este código' o 'buscá el error'.
+    contexto_pantalla: descripción textual del código, error o ventana visible en pantalla (usado en Modo DeepSeek y Modo Kimi).
     """
     pedido = (pedido or "").strip()
-    ruta = gemini_web.elegir_modelo(pedido)
     instruccion = pedido or PROMPT_EXPLICAR_CODIGO
     codigo = _codigo_nuevo_del_portapapeles()
+
+    if MODO_MOTOR in ("deepseek", "kimi", "minimax"):
+        if codigo:
+            if len(codigo) > MAX_CARACTERES_CODIGO:
+                codigo = codigo[:MAX_CARACTERES_CODIGO] + "\n# [recortado: el código superaba el límite]"
+            mensaje = f"{instruccion}\n\n```\n{codigo}\n```"
+            if MODO_MOTOR == "minimax":
+                return _consultar_en_modo_minimax(
+                    ocultar_secretos(mensaje),
+                    contexto_pantalla=contexto_pantalla,
+                    forzar_profundo=True,
+                )
+            if MODO_MOTOR == "kimi":
+                return _consultar_en_modo_kimi(
+                    ocultar_secretos(mensaje),
+                    contexto_pantalla=contexto_pantalla,
+                    razonamiento="high",
+                )
+            return _consultar_en_modo_deepseek(
+                ocultar_secretos(mensaje),
+                contexto_pantalla=contexto_pantalla,
+                forzar_profundo=True,
+            )
+        contexto_textual = (contexto_pantalla or "").strip()
+        if not contexto_textual:
+            controles = _inspeccionar_controles_pywinauto()
+            titulo, programa, _ = _info_ventana_activa()
+            contexto_textual = "\n".join(
+                p for p in (f"Ventana activa: {titulo} ({programa})" if titulo else "", controles) if p
+            ).strip()
+        contexto_final = contexto_textual or "(sin texto visible capturado de la pantalla)"
+        if MODO_MOTOR == "minimax":
+            return _consultar_en_modo_minimax(
+                instruccion,
+                contexto_pantalla=contexto_final,
+                forzar_profundo=True,
+            )
+        if MODO_MOTOR == "kimi":
+            return _consultar_en_modo_kimi(
+                instruccion,
+                contexto_pantalla=contexto_final,
+                razonamiento="high",
+            )
+        return _consultar_en_modo_deepseek(
+            instruccion,
+            contexto_pantalla=contexto_final,
+            forzar_profundo=True,
+        )
+
+    ruta = gemini_web.elegir_modelo(pedido)
+    etiqueta_motor = f"Gemini {ruta.modelo} · pensamiento {ruta.pensamiento}"
     if codigo:
         if len(codigo) > MAX_CARACTERES_CODIGO:
             codigo = codigo[:MAX_CARACTERES_CODIGO] + "\n# [recortado: el código superaba el límite]"
         mensaje = f"{instruccion}\n\n```\n{codigo}\n```"
-        return _respuesta_gemini(ocultar_secretos(mensaje), ruta=ruta)
+        salida_cod = _respuesta_gemini(ocultar_secretos(mensaje), ruta=ruta)
+        if not salida_cod.startswith("No pude usar Gemini web"):
+            cuerpo_cod = re.sub(r"^\[Gemini [^\]]*\]\n?", "", salida_cod).strip() or salida_cod
+            drive_memoria.registrar_ultima_investigacion(instruccion, cuerpo_cod, motor=etiqueta_motor)
+            memoria_chat.registrar_en_dossier(instruccion, cuerpo_cod, motor=etiqueta_motor)
+            actualizar_contexto_activo(tema=instruccion, resumen=cuerpo_cod)
+        return salida_cod
     try:
         captura = _capturar_pantalla_png()
     except Exception as e:
         return f"No había código nuevo en el portapapeles y no pude capturar la pantalla: {e}"
     mensaje = f"{instruccion}\n\nEl código está en la captura de pantalla adjunta. {PROMPT_EXPLICAR_CODIGO}"
-    return _respuesta_gemini(mensaje, ruta=ruta, imagen=captura)
+    salida_cap = _respuesta_gemini(mensaje, ruta=ruta, imagen=captura)
+    if not salida_cap.startswith("No pude usar Gemini web"):
+        cuerpo_cap = re.sub(r"^\[Gemini [^\]]*\]\n?", "", salida_cap).strip() or salida_cap
+        drive_memoria.registrar_ultima_investigacion(instruccion, cuerpo_cap, motor=etiqueta_motor)
+        memoria_chat.registrar_en_dossier(instruccion, cuerpo_cap, motor=etiqueta_motor)
+        actualizar_contexto_activo(tema=instruccion, resumen=cuerpo_cap)
+    return salida_cap
 
 
 _NOMBRES_CLAVE_REPO = re.compile(
@@ -1751,14 +2435,16 @@ def _elegir_archivos_relevantes(rutas: list[str], limite: int = MAX_ARCHIVOS_REP
 
 
 @herramienta
-def analizar_repositorio_con_gemini(repositorio: str, pedido: str = "") -> str:
-    """Extrae los archivos clave de un repositorio de GitHub (módulo estilo MCP) y pide el análisis a Gemini (4 Hydrogen; 3.1 Pro si pedís auditoría profunda).
-    repositorio: URL del repositorio o 'usuario/repo'.
+def analizar_repositorio_con_gemini(repositorio: str = "", pedido: str = "") -> str:
+    """Extrae los archivos clave de un repositorio de GitHub (módulo estilo MCP) y pide el análisis al especialista activo ('4 Hydrogen' por defecto; 'Neo' si pedís auditoría o investigación profunda). Si el usuario dice 'analizá el proyecto de nuevo' o 'ese repositorio', reutiliza automáticamente CONTEXTO_ACTIVO['ultimo_repo'].
+    repositorio: URL del repositorio o 'usuario/repo' (si se omite o dice 'ese repositorio'/'el proyecto', usa el último repositorio activo de la sesión).
     pedido: qué análisis quiere el usuario, por ejemplo 'explicame la arquitectura' o 'auditoría profunda de seguridad'.
     """
-    repo, nombre_limpio, error = _obtener_repo_github(repositorio)
+    repo_objetivo = _resolver_repo_con_contexto(repositorio)
+    repo, nombre_limpio, error = _obtener_repo_github(repo_objetivo)
     if error:
         return error
+    actualizar_contexto_activo(repo=nombre_limpio, tema=pedido or f"Análisis de {nombre_limpio}")
     try:
         arbol = repo.get_git_tree(repo.default_branch, recursive=True)
     except GithubException as e:
@@ -1781,13 +2467,112 @@ def analizar_repositorio_con_gemini(repositorio: str, pedido: str = "") -> str:
         bloques.append(f"### {ruta_archivo}\n```\n{contenido}\n```")
 
     pedido = (pedido or "").strip() or "Analizá este repositorio: arquitectura, flujo principal, calidad y riesgos."
-    # "auditoría profunda" también activa 3.1 Pro en un chat nuevo.
-    ruta = gemini_web.elegir_modelo(pedido)
     mensaje = (
         f"{pedido}\n\nRepositorio: {nombre_limpio} (rama {repo.default_branch}, {len(rutas)} archivos en total). "
         f"Te paso los {len(bloques)} archivos más relevantes:\n\n" + "\n\n".join(bloques)
     )
-    return _respuesta_gemini(mensaje, ruta=ruta)
+    if MODO_MOTOR == "minimax":
+        salida_repo = _consultar_en_modo_minimax(mensaje, forzar_profundo=True)
+        actualizar_contexto_activo(repo=nombre_limpio, tema=pedido, resumen=salida_repo)
+        return salida_repo
+    if MODO_MOTOR == "kimi":
+        salida_repo = _consultar_en_modo_kimi(mensaje, razonamiento="high")
+        actualizar_contexto_activo(repo=nombre_limpio, tema=pedido, resumen=salida_repo)
+        return salida_repo
+    if MODO_MOTOR == "deepseek":
+        salida_repo = _consultar_en_modo_deepseek(mensaje, forzar_profundo=True)
+        actualizar_contexto_activo(repo=nombre_limpio, tema=pedido, resumen=salida_repo)
+        return salida_repo
+    # "auditoría profunda" activa pensamiento Alto en Gemini Edge.
+    ruta = gemini_web.elegir_modelo(pedido)
+    salida_repo = _respuesta_gemini(mensaje, ruta=ruta)
+    etiqueta_repo = f"Gemini {ruta.modelo} · pensamiento {ruta.pensamiento}"
+    cuerpo_repo = re.sub(r"^\[Gemini [^\]]*\]\n?", "", salida_repo).strip() or salida_repo
+    drive_memoria.registrar_ultima_investigacion(
+        f"{nombre_limpio}: {pedido}",
+        cuerpo_repo,
+        motor=etiqueta_repo,
+        modo_profundo=(ruta.modelo == gemini_web.MODELO_NEO),
+    )
+    memoria_chat.registrar_en_dossier(
+        f"{nombre_limpio}: {pedido}",
+        cuerpo_repo,
+        motor=etiqueta_repo,
+    )
+    actualizar_contexto_activo(repo=nombre_limpio, tema=pedido, resumen=cuerpo_repo)
+    return salida_repo
+
+
+@herramienta
+def consultar_investigacion_activa(pregunta: str, tema: str = "") -> str:
+    """Busca instantáneamente en DOSSIER_ACTIVO (memoria local en RAM + SQLite, sin abrir Edge) los fragmentos exactos de investigaciones o análisis de repositorios ya realizados en la sesión.
+    pregunta: duda puntual, detalle, comando o sección a buscar dentro de las investigaciones ya hechas.
+    tema: filtro opcional por tema o nombre de repositorio (ej. 'PostgreSQL MVCC' o 'usuario/repo').
+    """
+    return memoria_chat.buscar_en_dossier(pregunta=pregunta, tema=tema)
+
+
+@herramienta
+def consultar_minimax(consulta: str, modo_profundo: bool = False, contexto_pantalla: str = "") -> str:
+    """Consulta directamente a MiniMax M3.1 Flash en NVIDIA NIM (motor rápido y gratuito para voz, sin abrir Edge). Palabras como 'investigá', 'hacé una investigación', 'averiguá', 'consultá' o 'explicame' usan SIEMPRE modo_profundo=False; activá modo_profundo=True únicamente si piden explícitamente 'investigación profunda', 'respuesta profunda', 'análisis profundo', 'razonamiento profundo' o 'a fondo'.
+    consulta: pregunta o análisis a consultar con MiniMax M3.1 Flash.
+    modo_profundo: false por defecto (450 tokens para voz); true únicamente ante pedido profundo explícito (2048 tokens).
+    contexto_pantalla: transcripción textual opcional de lo que se ve actualmente en pantalla.
+    """
+    consulta_limpia = (consulta or "").strip()
+    if not consulta_limpia:
+        return "Indicá qué querés consultarle a MiniMax."
+    salida = _consultar_en_modo_minimax(
+        consulta_limpia,
+        contexto_pantalla=contexto_pantalla,
+        forzar_profundo=bool(modo_profundo),
+    )
+    actualizar_contexto_activo(tema=consulta_limpia, resumen=salida)
+    return salida
+
+
+@herramienta
+def consultar_kimi(consulta: str, razonamiento: str = "low", contexto_pantalla: str = "") -> str:
+    """Consulta directamente a Kimi K3.1 Pro en NVIDIA NIM sin abrir Microsoft Edge. Palabras como 'investigá', 'hacé una investigación', 'averiguá', 'consultá' o 'explicame' usan SIEMPRE razonamiento='low'; usá 'high' (o 'max') únicamente si piden explícitamente 'investigación profunda', 'respuesta profunda', 'análisis profundo', 'razonamiento profundo' o 'a fondo'.
+    consulta: pregunta, análisis o código a consultar con Kimi K3.1 Pro.
+    razonamiento: esfuerzo de razonamiento ('low' por defecto; 'high' o 'max' únicamente ante pedido profundo explícito).
+    contexto_pantalla: transcripción opcional de lo que se ve actualmente en pantalla.
+    """
+    consulta_limpia = (consulta or "").strip()
+    if not consulta_limpia:
+        return "Indicá qué querés consultarle a Kimi."
+    salida = _consultar_en_modo_kimi(
+        consulta_limpia,
+        contexto_pantalla=contexto_pantalla,
+        razonamiento=razonamiento,
+    )
+    actualizar_contexto_activo(tema=consulta_limpia, resumen=salida)
+    return salida
+
+
+@herramienta
+def nuevo_chat_gemini() -> str:
+    """Abre un chat nuevo y limpio en Gemini Web (Microsoft Edge) y reinicia el contador de turnos del hilo actual.
+    """
+    return gemini_web.nuevo_chat()
+
+
+@herramienta
+def guardar_en_drive(titulo: str = "") -> str:
+    """Guarda la última investigación completa en un Google Doc dentro de 'Jarvis/Investigaciones' en Google Drive (SOLO cuando el usuario lo pida explícitamente).
+    titulo: título descriptivo opcional para el documento (ej. 'DTO en Java Spring Boot'); si se omite, se genera con la fecha y el tema investigado.
+    """
+    return drive_memoria.guardar_investigacion_drive(titulo=titulo or None)
+
+
+@herramienta
+def buscar_en_drive(consulta: str) -> str:
+    """Busca una investigación guardada previamente en la carpeta 'Jarvis/Investigaciones' de Google Drive y devuelve su contenido completo para explicárselo al usuario.
+    consulta: tema o palabras clave del documento a buscar en Google Drive (ej. 'DTOs', 'PostgreSQL MVCC').
+    """
+    salida = drive_memoria.buscar_investigacion_drive(consulta=consulta)
+    actualizar_contexto_activo(tema=consulta, resumen=salida)
+    return salida
 
 
 # ---------------------------------------------------------------- Orquestador Autónomo y Enjambre Multi-Cerebro
@@ -1798,7 +2583,7 @@ from . import enjambre_web, orquestador_autonomo  # noqa: E402
 _ESTADO_ENJAMBRE = enjambre_web._ESTADO_ENJAMBRE
 
 MENSAJE_ENJAMBRE_SEGUNDO_PLANO = (
-    "Enjambre iniciado en segundo plano (DeepSeek + ChatGPT + Juez Neo). "
+    "Enjambre iniciado en segundo plano (DeepSeek API + OpenRouter + Juez Neo Medio). "
     "El usuario puede seguir conversando normalmente de otros temas y consultar el veredicto en unos segundos."
 )
 
@@ -1847,6 +2632,12 @@ def _correr_enjambre_en_segundo_plano(
         _ESTADO_ENJAMBRE["resultado"] = resultado
         _ESTADO_ENJAMBRE["etapa"] = "Completado"
         _ESTADO_ENJAMBRE["estado"] = "completado"
+        drive_memoria.registrar_ultima_investigacion(
+            consulta,
+            resultado,
+            motor=f"Enjambre Multi-Cerebro · Juez {modelo_juez} ({nivel_juez})",
+            modo_profundo=True,
+        )
     except Exception as e:
         detalle = f"{type(e).__name__}: {e}"
         _ESTADO_ENJAMBRE["resultado"] = f"Error en el enjambre ({detalle})"
@@ -1861,7 +2652,7 @@ def consultar_enjambre_multicerebro(
     modelo_juez: str = gemini_web.MODELO_NEO,
     nivel_juez: str = gemini_web.PENSAMIENTO_MEDIO,
 ) -> str:
-    """Inicia en segundo plano el Enjambre Multi-Cerebro (DeepSeek + ChatGPT + Juez 'Neo' en 'Medio') o devuelve el veredicto si ya terminó.
+    """Inicia en segundo plano el Enjambre Multi-Cerebro (DeepSeek API + OpenRouter + Juez 'Neo' en 'Medio') sin importar el modo activo, o devuelve el veredicto si ya terminó.
     consulta: el problema técnico, arquitectónico o de código a resolver (o pregunta de si ya terminó el enjambre).
     contexto_pantalla: transcripción de los datos visibles en pantalla (si aplica).
     modelo_juez: modelo Juez en Gemini web ('Neo' por defecto).
@@ -1891,7 +2682,7 @@ def consultar_enjambre_multicerebro(
     _ESTADO_ENJAMBRE.update({
         "estado": "en_progreso",
         "consulta": consulta_limpia,
-        "etapa": f"Deliberando en paralelo (DeepSeek + ChatGPT + Juez {modelo_juez_norm})",
+        "etapa": f"Deliberando en paralelo (DeepSeek API + OpenRouter + Juez {modelo_juez_norm})",
         "resultado": "",
     })
     hilo = _threading.Thread(

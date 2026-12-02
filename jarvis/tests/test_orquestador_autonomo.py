@@ -197,3 +197,24 @@ def test_iniciar_tarea_autonoma_issue_retorna_inmediato_y_es_no_bloqueante(monke
     assert "iniciar_tarea_autonoma_issue" in vision.NO_BLOQUEANTES
     assert "consultar_estado_tarea_autonoma" in vision.NO_BLOQUEANTES
 
+
+def test_completar_tarea_dispara_callback_proactivo_una_sola_vez_y_cambia_estado():
+    notificaciones = []
+    orquestador_autonomo.registrar_notificador_resultado(
+        lambda tid, motor, res, err: notificaciones.append((tid, motor, res, err))
+    )
+    tid = orquestador_autonomo.registrar_tarea_en_ejecucion("Gemini", "consulta sobre MVCC")
+    assert orquestador_autonomo._ESTADO_TAREA_AUTONOMA["estado"] == "en_ejecucion"
+    assert orquestador_autonomo._ESTADO_TAREA_AUTONOMA["anunciado"] is False
+
+    ok = orquestador_autonomo.completar_tarea_si_vigente(tid, "Gemini", "Resultado MVCC completo.")
+    assert ok is True
+    assert orquestador_autonomo._ESTADO_TAREA_AUTONOMA["estado"] == "completado"
+    assert orquestador_autonomo._ESTADO_TAREA_AUTONOMA["anunciado"] is True
+    assert notificaciones == [(tid, "Gemini", "Resultado MVCC completo.", False)]
+
+    # Llamadas adicionales con el mismo task_id no duplican el anuncio
+    orquestador_autonomo.completar_tarea_si_vigente(tid, "Gemini", "Resultado MVCC completo.")
+    assert len(notificaciones) == 1
+    assert "Tarea autónoma completada (Gemini)." in orquestador_autonomo.consultar_estado_tarea()
+

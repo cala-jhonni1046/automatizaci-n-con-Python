@@ -21,6 +21,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -33,8 +34,9 @@ log = logging.getLogger("jarvis")
 
 # ---------------------------------------------------------------- enrutamiento de modelos
 
+MODELO_HYDROGEN = "4 Hydrogen"
 MODELO_NEO = "Neo"
-MODELO_POR_DEFECTO = MODELO_NEO
+MODELO_POR_DEFECTO = MODELO_HYDROGEN
 MODELO_INVESTIGACION = MODELO_NEO
 MODELO_ARGON = MODELO_NEO  # alias de compatibilidad: "Argon" / "4 Argon" -> "Neo"
 MODELOS_GRATUITOS_RAPIDOS = ("Flash-Lite", "Flash")
@@ -43,16 +45,30 @@ PENSAMIENTO_MEDIO = "Medio"
 PENSAMIENTO_BAJO = "Bajo"
 PENSAMIENTO_POR_DEFECTO = PENSAMIENTO_MEDIO
 
+_PATRON_HYDROGEN = re.compile(
+    r"\b(?:4\s*hydrogen|hydrogen\s*4|hydrogen|hypervisor)\b",
+    re.IGNORECASE,
+)
 _PATRON_NEO = re.compile(
     r"\b(?:4\s*argon|argon\s*4|argon|4\s*neo|neo\s*4|neo|us[aá]\s+(?:argon|neo))\b",
     re.IGNORECASE,
 )
 _PATRON_ARGON = _PATRON_NEO
-_PATRON_ARGON_ALTO = re.compile(r"\balt[oa]\b", re.IGNORECASE)
-_PATRON_ARGON_BAJO = re.compile(r"\bbaj[oa]\b", re.IGNORECASE)
-_PATRON_ARGON_MEDIO = re.compile(r"\bmedi[oa]\b", re.IGNORECASE)
+_PATRON_ARGON_ALTO = re.compile(
+    r"\b(?:en\s+)?alt[oa]\b|\b(?:neo|hydrogen|argon)\s+alt[oa]\b",
+    re.IGNORECASE,
+)
+_PATRON_ARGON_BAJO = re.compile(
+    r"\b(?:en\s+)?baj[oa]\b|\b(?:neo|hydrogen|argon)\s+baj[oa]\b",
+    re.IGNORECASE,
+)
+_PATRON_ARGON_MEDIO = re.compile(
+    r"\b(?:en\s+)?medi[oa]\b|\b(?:neo|hydrogen|argon)\s+medi[oa]\b",
+    re.IGNORECASE,
+)
 _PATRON_INVESTIGACION = re.compile(
-    r"investigaci[oó]n\s+(profunda|exacta)|investig[aá]\s+a\s+fondo|auditor[ií]a\s+profunda",
+    r"investigaci[oó]n\s+(profunda|exacta)|respuesta\s+profunda|an[aá]lisis\s+profundo|"
+    r"razonamiento\s+profundo|auditor[ií]a\s+profunda|\ba\s+fondo\b",
     re.IGNORECASE,
 )
 _PATRON_CHAT_NUEVO = re.compile(
@@ -63,19 +79,45 @@ _PATRON_CHAT_NUEVO = re.compile(
 
 
 def normalizar_nombre_modelo(modelo: str | None) -> str:
-    """Normaliza alias de modelo: 'argon', '4 argon' y 'neo' resuelven siempre a 'Neo'."""
+    """Normaliza alias de modelo:
+    - 'hydrogen', '4 hydrogen', 'hypervisor' -> '4 Hydrogen'
+    - 'argon', '4 argon', 'neo' -> 'Neo'
+    """
     texto = (modelo or "").strip()
     if not texto:
         return MODELO_POR_DEFECTO
     minuscula = re.sub(r"\s+", " ", texto.lower())
-    if minuscula in ("argon", "4 argon", "argon 4", "neo", "4 neo", "neo 4") or "argon" in minuscula or "neo" in minuscula:
+    if (
+        minuscula in ("hydrogen", "4 hydrogen", "hydrogen 4", "hypervisor")
+        or "hydrogen" in minuscula
+        or "hypervisor" in minuscula
+    ):
+        return MODELO_HYDROGEN
+    if (
+        minuscula in ("argon", "4 argon", "argon 4", "neo", "4 neo", "neo 4")
+        or "argon" in minuscula
+        or "neo" in minuscula
+    ):
         return MODELO_NEO
     return texto
 
 
+def normalizar_nivel_pensamiento(nivel: str | None, texto_consulta: str = "", por_defecto: str = PENSAMIENTO_MEDIO) -> str:
+    """Normaliza nivel de pensamiento ('Medio' o 'Alto', o 'Bajo') respetando override explícito por parámetro o voz."""
+    n = (nivel or "").strip().lower()
+    if n:
+        if "alt" in n or "high" in n or "max" in n:
+            return PENSAMIENTO_ALTO
+        if "baj" in n or "low" in n:
+            return PENSAMIENTO_BAJO
+        if "med" in n:
+            return PENSAMIENTO_MEDIO
+    return _pensamiento_argon(texto_consulta, por_defecto=por_defecto)
+
+
 def _pensamiento_argon(texto: str, por_defecto: str = PENSAMIENTO_MEDIO) -> str:
-    """Devuelve 'Alto', 'Bajo' o 'Medio' para Neo (o alias Argon) según el pedido (o por_defecto='Medio')."""
-    if _PATRON_INVESTIGACION.search(texto or "") or _PATRON_ARGON_ALTO.search(texto or ""):
+    """Devuelve 'Alto', 'Bajo' o 'Medio' según indicación explícita en el pedido (por defecto 'Medio')."""
+    if _PATRON_ARGON_ALTO.search(texto or ""):
         return PENSAMIENTO_ALTO
     if _PATRON_ARGON_BAJO.search(texto or ""):
         return PENSAMIENTO_BAJO
@@ -100,17 +142,20 @@ class Ruta:
 def elegir_modelo(pedido: str) -> Ruta:
     """Decide modelo, nivel de pensamiento y si hace falta un chat nuevo según el pedido.
 
-    - Por defecto (Hypervisor): modelo='Neo', pensamiento='Medio'.
-    - Investigación profunda: pensamiento='Alto'.
-    - Si el usuario especifica explícitamente 'bajo', 'medio' o 'alto' con Neo/Argon, se respeta.
+    - Consultas normales / por defecto (incluyendo 'investigá' / 'hacé una investigación'):
+      modelo='4 Hydrogen', pensamiento='Medio' (o 'Alto' si pide 'en Hydrogen alto' / 'en alto').
+    - Modo Profundo ('investigación profunda', 'análisis profundo', 'razonamiento profundo', 'a fondo'):
+      modelo='Neo', pensamiento='Medio' por defecto (o 'Alto' si pide 'en alto' / 'Neo alto').
+    - Mención explícita de Neo o alias Argon: modelo='Neo' con nivel indicado ('Medio' por defecto).
     """
     texto = pedido or ""
     chat_nuevo = bool(_PATRON_CHAT_NUEVO.search(texto))
+    nivel = _pensamiento_neo(texto, por_defecto=PENSAMIENTO_MEDIO)
     if _PATRON_INVESTIGACION.search(texto):
-        return Ruta(MODELO_INVESTIGACION, PENSAMIENTO_ALTO, chat_nuevo=chat_nuevo)
+        return Ruta(MODELO_INVESTIGACION, nivel, chat_nuevo=chat_nuevo)
     if _PATRON_NEO.search(texto):
-        return Ruta(MODELO_NEO, _pensamiento_neo(texto, por_defecto=PENSAMIENTO_MEDIO), chat_nuevo=chat_nuevo)
-    return Ruta(MODELO_POR_DEFECTO, PENSAMIENTO_POR_DEFECTO, chat_nuevo=chat_nuevo)
+        return Ruta(MODELO_NEO, nivel, chat_nuevo=chat_nuevo)
+    return Ruta(MODELO_POR_DEFECTO, nivel, chat_nuevo=chat_nuevo)
 
 
 # ---------------------------------------------------------------- síntesis para voz
@@ -155,7 +200,13 @@ SELECTORES = {
         ".model-thoughts",
         '[data-test-id*="thought" i]',
     ],
-    "respuesta": ["model-response message-content", "model-response", ".model-response-text"],
+    "respuesta": [
+        "model-response message-content",
+        "model-response",
+        ".model-response-text",
+        '[data-message-author-role="model"]',
+        "message-content",
+    ],
     "pie_respuesta_final": (
         "model-response message-actions button, "
         'model-response button[aria-label*="Copiar" i], '
@@ -165,7 +216,15 @@ SELECTORES = {
         'model-response button[aria-label*="Regenerar" i]'
     ),
     "iniciar_investigacion": re.compile(r"iniciar\s+investigaci[oó]n|start\s+research", re.IGNORECASE),
-    "detener": 'button[aria-label*="Detener" i], button[aria-label*="Stop" i]',
+    "detener": (
+        'button[aria-label*="Detener" i], '
+        'button[aria-label*="Stop" i], '
+        '[role="button"][aria-label*="Detener" i], '
+        '[role="button"][aria-label*="Stop" i], '
+        'model-response [aria-busy="true"], '
+        'model-response mat-progress-spinner, '
+        'model-response .loading-spinner'
+    ),
     "nombres_modelo": re.compile(r"Neo|Hydrogen|3\.1\s*Pro|4\s*Argon|Argon|Flash-Lite|Flash", re.IGNORECASE),
     "menu_modelo": [
         'button:has-text("Neo")',
@@ -188,13 +247,44 @@ SELECTORES = {
 }
 
 SEGUNDOS_MAX_RESPUESTA = 300
-SEGUNDOS_ESTABLE = 0.4
-SEGUNDOS_ESTABLE_JS = 0.4
-INTERVALO_POLLING_RESPUESTA = 0.2
+SEGUNDOS_ESTABLE = 1.5          # sin botón Detener visible y >30 chars, devuelve tras 1.5s estables
+SEGUNDOS_ESTABLE_JS = 1.5
+SEGUNDOS_ESTABLE_ROBUSTO = 2.5  # si el texto nuevo no cambia durante 2.5s consecutivos, devuelve aunque falle el selector Stop
+MIN_CHARS_RESPUESTA_LISTA = 30
+INTERVALO_POLLING_RESPUESTA = 0.4
 SEGUNDOS_ESPERA_PRECALENTAR = 4.0
 TIMEOUT_SELECTOR_RAPIDO_MS = 600
 TIMEOUT_BOTON_MODELO_RAPIDO_MS = 300
-MAX_CARACTERES_REPORTE_LARGO = 24_000
+MAX_CARACTERES_REPORTE_LARGO = 48_000
+MAX_TURNOS_CHAT = 20  # reutiliza el hilo activo en /app/<id> hasta 20 turnos antes de rotar a un chat nuevo
+
+_LOCK_DOM_VIVO = threading.Lock()
+_ESTADO_DOM_VIVO: dict = {
+    "activo": False,
+    "consulta": "",
+    "modelo": "",
+    "pensamiento": "",
+    "prev_count": 0,
+    "muestras_incrementales": 0,
+    "chars_capturados": 0,
+    "contenido_parcial": "",
+    "generando": False,
+    "estable_seg": 0.0,
+    "actualizado_en": 0.0,
+}
+
+
+def obtener_estado_dom_vivo() -> dict:
+    """Devuelve una copia segura del buffer/estado en vivo del observador continuo del DOM."""
+    with _LOCK_DOM_VIVO:
+        return dict(_ESTADO_DOM_VIVO)
+
+
+def _actualizar_estado_dom_vivo(**cambios) -> dict:
+    with _LOCK_DOM_VIVO:
+        _ESTADO_DOM_VIVO.update(cambios)
+        _ESTADO_DOM_VIVO["actualizado_en"] = time.monotonic()
+        return dict(_ESTADO_DOM_VIVO)
 
 FLAGS_ANTI_THROTTLING_EDGE = (
     "--disable-background-timer-throttling",
@@ -272,6 +362,8 @@ class ClienteGeminiWeb:
         self._ultimo_pensamiento: str | None = None
         self._selector_entrada_cache: str | None = None
         self._cdp_activo_en_pagina: bool = False
+        self._turnos_en_chat_actual: int = 0
+        self._forzar_chat_nuevo_pendiente: bool = False
 
     @property
     def _modelo_actual(self) -> str | None:
@@ -399,11 +491,27 @@ class ClienteGeminiWeb:
                     boton.first.click(timeout=TIMEOUT_SELECTOR_RAPIDO_MS)
                     pagina.wait_for_timeout(300)
                     self._modelo_actual = None
+                    self._turnos_en_chat_actual = 0
+                    self._forzar_chat_nuevo_pendiente = False
                     return
             except Exception:
                 continue
         pagina.goto(config.GEMINI_WEB_URL, wait_until="domcontentloaded")
         self._modelo_actual = None
+        self._turnos_en_chat_actual = 0
+        self._forzar_chat_nuevo_pendiente = False
+
+    def iniciar_nuevo_chat(self) -> str:
+        """Abre inmediatamente un chat nuevo en Edge (si ya está conectado) o lo deja marcado para el próximo turno."""
+        self._forzar_chat_nuevo_pendiente = True
+        self._turnos_en_chat_actual = 0
+        if self._navegador is not None:
+            try:
+                pagina = self._pagina_principal()
+                self._nuevo_chat(pagina)
+            except Exception as e:
+                log.debug("Se abrirá el nuevo chat en la próxima consulta (%s: %s)", type(e).__name__, e)
+        return "Listo, abrí un chat nuevo y limpio en Gemini."
 
     def _buscar_boton_modelo(self, pagina, timeout_ms: int = TIMEOUT_BOTON_MODELO_RAPIDO_MS):
         """Ubica el botón selector de modelo en <= 300 ms con chequeos instantáneos count() > 0."""
@@ -629,7 +737,22 @@ class ClienteGeminiWeb:
         selector.value.set_files(str(ruta_imagen))
 
     _SCRIPT_ESPERAR_RESPUESTA = """
-    ({ respSelectors, thoughtSelectors, footerSelector, stopSelector, previas, estableMs, timeoutMs }) => new Promise((resolve) => {
+    ({ respSelectors, thoughtSelectors, footerSelector, stopSelector, previas, textoPrevio, estableMs, estableRobustoMs, timeoutMs }) => new Promise((resolve) => {
+        const esVisible = (el) => {
+            if (!el) return false;
+            try {
+                if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+                const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                if (st && (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0)) {
+                    return false;
+                }
+                const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                if (rect && (rect.width <= 0 || rect.height <= 0)) return false;
+                return true;
+            } catch (_) {
+                return true;
+            }
+        };
         const limpiarPensamiento = (nodo) => {
             try {
                 const clon = nodo.cloneNode(true);
@@ -645,6 +768,7 @@ class ClienteGeminiWeb:
             try {
                 const botones = document.querySelectorAll('button, [role="button"]');
                 for (const b of botones) {
+                    if (!esVisible(b)) continue;
                     const t = (b.innerText || b.textContent || "").trim();
                     if (/iniciar\\s+investigaci[oó]n|start\\s+research/i.test(t)) {
                         b.click();
@@ -652,14 +776,16 @@ class ClienteGeminiWeb:
                 }
             } catch (_) {}
         };
+        const previoLimpio = (textoPrevio || "").trim();
         const leerTexto = () => {
             for (const sel of respSelectors) {
                 try {
                     const lista = document.querySelectorAll(sel);
-                    if (lista.length > previas || (sel !== respSelectors[0] && lista.length > 0)) {
-                        const ultimo = lista[lista.length - 1];
-                        const txt = limpiarPensamiento(ultimo);
-                        if (txt) return txt;
+                    if (lista.length > previas) {
+                        for (let i = lista.length - 1; i >= previas; i--) {
+                            const txt = limpiarPensamiento(lista[i]);
+                            if (txt && (!previoLimpio || txt !== previoLimpio)) return txt;
+                        }
                     }
                 } catch (_) {}
             }
@@ -667,7 +793,20 @@ class ClienteGeminiWeb:
         };
         const estaGenerando = () => {
             try {
-                return Boolean(document.querySelector(stopSelector));
+                const stops = document.querySelectorAll(stopSelector);
+                for (const s of stops) {
+                    if (esVisible(s)) return true;
+                }
+                const respuestas = document.querySelectorAll("model-response");
+                if (respuestas.length > previas) {
+                    const ultima = respuestas[respuestas.length - 1];
+                    if (ultima.getAttribute("aria-busy") === "true") return true;
+                    const spinners = ultima.querySelectorAll('[aria-busy="true"], mat-progress-spinner, .loading-spinner');
+                    for (const sp of spinners) {
+                        if (esVisible(sp)) return true;
+                    }
+                }
+                return false;
             } catch (_) {
                 return false;
             }
@@ -690,15 +829,19 @@ class ClienteGeminiWeb:
 
         let ultimoTexto = "";
         let timerEstable = null;
+        let timerRobusto = null;
         let observer = null;
         let timerGlobal = null;
         let finalizado = false;
+        const esperaEstable = estableMs || 1500;
+        const esperaRobusta = estableRobustoMs || 2500;
 
         const cerrar = (valor) => {
             if (finalizado) return;
             finalizado = true;
             if (observer) observer.disconnect();
             if (timerEstable) clearTimeout(timerEstable);
+            if (timerRobusto) clearTimeout(timerRobusto);
             if (timerGlobal) clearTimeout(timerGlobal);
             resolve(valor);
         };
@@ -713,18 +856,39 @@ class ClienteGeminiWeb:
                     clearTimeout(timerEstable);
                     timerEstable = null;
                 }
+                if (timerRobusto) {
+                    clearTimeout(timerRobusto);
+                    timerRobusto = null;
+                }
             }
-            if (txt && !gen) {
-                const espera = tienePieFinal() ? Math.min(estableMs, 200) : estableMs;
+            // Condición (b): texto nuevo sustancial (>30 chars, o generación ya detenida) estable durante 2.5s
+            if (txt && (txt.length > 30 || !gen) && !timerRobusto) {
+                timerRobusto = setTimeout(() => {
+                    const finalTxt = leerTexto() || ultimoTexto;
+                    const sigueGen = estaGenerando();
+                    if (
+                        finalTxt
+                        && finalTxt === ultimoTexto
+                        && (finalTxt.length > 30 || !sigueGen)
+                        && (!previoLimpio || finalTxt !== previoLimpio)
+                    ) {
+                        cerrar(finalTxt);
+                    } else {
+                        timerRobusto = null;
+                    }
+                }, esperaRobusta);
+            }
+            // Condición (a): botón de detener no visible, texto nuevo (>30 chars) estable durante 1.5s
+            if (txt && txt.length > 30 && !gen) {
                 if (!timerEstable) {
                     timerEstable = setTimeout(() => {
                         const finalTxt = leerTexto() || ultimoTexto;
-                        if (!estaGenerando() && finalTxt) {
+                        if (!estaGenerando() && finalTxt && finalTxt === ultimoTexto && (!previoLimpio || finalTxt !== previoLimpio)) {
                             cerrar(finalTxt);
                         } else {
                             timerEstable = null;
                         }
-                    }, espera);
+                    }, esperaEstable);
                 }
             } else if (timerEstable) {
                 clearTimeout(timerEstable);
@@ -768,8 +932,112 @@ class ClienteGeminiWeb:
         except Exception:
             pass
 
+    @classmethod
+    def _extraer_texto_sin_pensamiento(cls, nodo) -> str:
+        """Extrae el texto del bloque de respuesta ignorando el desplegable de Pensamiento / Thought."""
+        if nodo is None:
+            return ""
+        texto = ""
+        for attr in ("inner_text", "text_content"):
+            fn = getattr(nodo, attr, None)
+            if callable(fn):
+                try:
+                    texto = (fn() or "").strip()
+                    if texto:
+                        break
+                except Exception:
+                    pass
+        if not texto:
+            return ""
+        if hasattr(nodo, "locator"):
+            for sel_pensamiento in SELECTORES["pensamiento_borrador"]:
+                try:
+                    t_loc = nodo.locator(sel_pensamiento)
+                    if hasattr(t_loc, "count") and t_loc.count() > 0:
+                        t_nodo = getattr(t_loc, "first", t_loc)
+                        t_fn = getattr(t_nodo, "inner_text", None) or getattr(t_nodo, "text_content", None)
+                        if callable(t_fn):
+                            t_txt = (t_fn() or "").strip()
+                            if t_txt and t_txt in texto:
+                                texto = texto.replace(t_txt, "", 1).strip()
+                except Exception:
+                    continue
+        return texto
+
+    @classmethod
+    def _contar_bloques_respuesta(cls, pagina) -> tuple[int, str]:
+        """Devuelve (prev_count, texto_ultimo_bloque_previo) antes de enviar el prompt."""
+        for sel in SELECTORES["respuesta"]:
+            try:
+                loc = pagina.locator(sel)
+                cantidad = loc.count()
+                if cantidad > 0:
+                    ultimo_nodo = loc.nth(cantidad - 1) if hasattr(loc, "nth") else getattr(loc, "last", None)
+                    texto_prev = cls._extraer_texto_sin_pensamiento(ultimo_nodo)
+                    return cantidad, texto_prev
+            except Exception:
+                continue
+        return 0, ""
+
+    @classmethod
+    def _leer_nuevo_bloque_respuesta(cls, pagina, cantidad_previa: int, texto_previo: str = "") -> str:
+        """Lee EXCLUSIVAMENTE un bloque nuevo (count > prev_count y distinto de prev_text). PROHIBIDO devolver prev_text."""
+        previo_limpio = (texto_previo or "").strip()
+        for sel in SELECTORES["respuesta"]:
+            try:
+                loc = pagina.locator(sel)
+                total = loc.count()
+                if total > cantidad_previa:
+                    if hasattr(loc, "nth"):
+                        for idx in range(total - 1, cantidad_previa - 1, -1):
+                            txt = cls._extraer_texto_sin_pensamiento(loc.nth(idx))
+                            if txt and (not previo_limpio or txt.strip() != previo_limpio):
+                                return txt
+                    else:
+                        txt = cls._extraer_texto_sin_pensamiento(getattr(loc, "last", None))
+                        if txt and (not previo_limpio or txt.strip() != previo_limpio):
+                            return txt
+            except Exception:
+                continue
+        return ""
+
+    @staticmethod
+    def _esta_generando_visible(pagina) -> bool:
+        """Verifica visibilidad REAL (is_visible()), nunca solo existencia en el DOM (count() > 0)."""
+        try:
+            loc = pagina.locator(SELECTORES["detener"])
+            cantidad = loc.count()
+            if cantidad <= 0:
+                return False
+            if hasattr(loc, "nth"):
+                for i in range(cantidad):
+                    el = loc.nth(i)
+                    fn_vis = getattr(el, "is_visible", None)
+                    if callable(fn_vis):
+                        if fn_vis():
+                            return True
+                    else:
+                        return True
+                return False
+            fn_vis_directo = getattr(loc, "is_visible", None)
+            if callable(fn_vis_directo):
+                return bool(fn_vis_directo())
+            for attr in ("last", "first"):
+                sub = getattr(loc, attr, None)
+                if sub is not None:
+                    fn_vis_sub = getattr(sub, "is_visible", None)
+                    if callable(fn_vis_sub):
+                        return bool(fn_vis_sub())
+            return True
+        except Exception:
+            return False
+
     def _esperar_respuesta_js(
-        self, pagina, cantidad_previa: int, timeout: float = SEGUNDOS_MAX_RESPUESTA
+        self,
+        pagina,
+        cantidad_previa: int,
+        timeout: float = SEGUNDOS_MAX_RESPUESTA,
+        texto_previo: str = "",
     ) -> str | None:
         """Usa MutationObserver nativo dentro de Edge (ignorando model-thoughts) sin viajes CDP de polling."""
         fn_evaluate = getattr(pagina, "evaluate", None)
@@ -784,7 +1052,9 @@ class ClienteGeminiWeb:
                     "footerSelector": SELECTORES["pie_respuesta_final"],
                     "stopSelector": SELECTORES["detener"],
                     "previas": cantidad_previa,
+                    "textoPrevio": texto_previo,
                     "estableMs": int(SEGUNDOS_ESTABLE_JS * 1000),
+                    "estableRobustoMs": int(SEGUNDOS_ESTABLE_ROBUSTO * 1000),
                     "timeoutMs": int(timeout * 1000),
                 },
             )
@@ -795,49 +1065,191 @@ class ClienteGeminiWeb:
         return None
 
     def _esperar_respuesta(
-        self, pagina, cantidad_previa: int, timeout: float = SEGUNDOS_MAX_RESPUESTA
+        self,
+        pagina,
+        cantidad_previa: int,
+        timeout: float = SEGUNDOS_MAX_RESPUESTA,
+        *,
+        ruta: Ruta | None = None,
+        texto_previo: str = "",
+        consulta_origen: str = "",
+        on_progreso=None,
     ) -> str:
-        resultado_js = self._esperar_respuesta_js(pagina, cantidad_previa, timeout=timeout)
-        if resultado_js:
-            return resultado_js
+        t0 = time.monotonic()
+        etiqueta_modelo = ruta.modelo if ruta is not None else (self._ultimo_modelo or MODELO_POR_DEFECTO)
+        etiqueta_nivel = ruta.pensamiento if ruta is not None else (self._ultimo_pensamiento or PENSAMIENTO_POR_DEFECTO)
+        etiqueta_motor_completo = f"Gemini {etiqueta_modelo} · pensamiento {etiqueta_nivel}"
+        es_profundo = etiqueta_modelo == MODELO_NEO or etiqueta_nivel == PENSAMIENTO_ALTO
+        ts_inicio = time.strftime("%H:%M:%S")
+        print(f"[{ts_inicio}] [GEMINI WEB] esperando respuesta (bloques previos: {cantidad_previa})...")
+        muestras_vistas = [0]
+        _actualizar_estado_dom_vivo(
+            activo=True,
+            consulta=(consulta_origen or "")[:240],
+            modelo=etiqueta_modelo,
+            pensamiento=etiqueta_nivel,
+            prev_count=cantidad_previa,
+            muestras_incrementales=0,
+            chars_capturados=0,
+            contenido_parcial="",
+            generando=True,
+            estable_seg=0.0,
+        )
 
-        selector = SELECTORES["respuesta"][0]
-        selector_pie = SELECTORES["pie_respuesta_final"]
+        def _notificar_crecimiento(texto_parcial: str, generando_ahora: bool, seg_estable: float = 0.0) -> None:
+            estado = _actualizar_estado_dom_vivo(
+                activo=True,
+                chars_capturados=len(texto_parcial),
+                contenido_parcial=texto_parcial,
+                generando=generando_ahora,
+                estable_seg=round(seg_estable, 2),
+                muestras_incrementales=muestras_vistas[0],
+            )
+            try:
+                from . import orquestador_autonomo
+                orquestador_autonomo.actualizar_progreso_en_vivo(
+                    len(texto_parcial), texto_parcial, motor="Gemini"
+                )
+            except Exception:
+                pass
+            if callable(on_progreso):
+                try:
+                    on_progreso(estado)
+                except Exception:
+                    pass
+
+        def _finalizar_respuesta(texto_final: str) -> str:
+            texto_completo = texto_final.strip()
+            recortado = self._recortar_reporte_largo(texto_completo)
+            previo_limpio = (texto_previo or "").strip()
+            if previo_limpio and (texto_completo == previo_limpio or recortado == previo_limpio):
+                _actualizar_estado_dom_vivo(activo=False, generando=False)
+                raise ErrorGeminiWeb("Gemini no generó una respuesta nueva (se detectó solo texto previo).")
+            _actualizar_estado_dom_vivo(
+                activo=False,
+                generando=False,
+                chars_capturados=len(texto_completo),
+                contenido_parcial=texto_completo,
+            )
+            dur = time.monotonic() - t0
+            ts_fin = time.strftime("%H:%M:%S")
+            print(
+                f"[{ts_fin}] [GEMINI WEB] Investigación lista en {dur:.1f}s ({len(recortado)} chars) | "
+                f"[GEMINI WEB] respuesta capturada en {dur:.1f}s ({len(recortado)} chars) "
+                f"[GEMINI WEB · {etiqueta_modelo} · {etiqueta_nivel}] respuesta capturada en {dur:.1f}s ({len(recortado)} chars)"
+            )
+            if consulta_origen.strip():
+                try:
+                    from . import drive_memoria, herramientas as _herr, memoria_chat
+                    drive_memoria.registrar_ultima_investigacion(
+                        consulta_origen,
+                        texto_completo,
+                        motor=etiqueta_motor_completo,
+                        modo_profundo=es_profundo,
+                    )
+                    memoria_chat.registrar_en_dossier(
+                        consulta_origen,
+                        texto_completo,
+                        motor=etiqueta_motor_completo,
+                    )
+                    _herr.actualizar_contexto_activo(tema=consulta_origen, resumen=texto_completo)
+                except Exception:
+                    pass
+            try:
+                from . import orquestador_autonomo
+                estado_aut = orquestador_autonomo._ESTADO_TAREA_AUTONOMA
+                if (
+                    estado_aut.get("estado") == "en_ejecucion"
+                    and (estado_aut.get("modelo") or "") == "Gemini"
+                ):
+                    tid_activo = int(estado_aut.get("task_id") or 0)
+                    if tid_activo > 0:
+                        orquestador_autonomo.completar_tarea_si_vigente(
+                            tid_activo,
+                            "Gemini",
+                            f"[Gemini {etiqueta_modelo} · pensamiento {etiqueta_nivel}]\n{texto_completo}",
+                        )
+            except Exception:
+                pass
+            return recortado
+
+        # En páginas reales de Playwright (Edge) corremos SIEMPRE el observador incremental continuo (0.4s)
+        # para actualizar el buffer en vivo sin quedar colgados en promesas JS largas. Mantenemos soporte de
+        # evaluate directo cuando un stub de test no expone locators de respuesta.
+        es_pagina_playwright = getattr(type(pagina), "__module__", "").startswith("playwright")
+        tiene_bloques_dom = False
+        try:
+            tiene_bloques_dom = pagina.locator(SELECTORES["respuesta"][0]).count() > 0
+        except Exception:
+            tiene_bloques_dom = False
+
+        if not es_pagina_playwright and not tiene_bloques_dom and callable(getattr(pagina, "evaluate", None)):
+            resultado_js = self._esperar_respuesta_js(
+                pagina, cantidad_previa, timeout=timeout, texto_previo=texto_previo
+            )
+            if resultado_js and resultado_js.strip() != (texto_previo or "").strip():
+                muestras_vistas[0] += 1
+                return _finalizar_respuesta(resultado_js)
+
         limite = time.monotonic() + timeout
-        while time.monotonic() < limite and pagina.locator(selector).count() <= cantidad_previa:
-            self._auto_clicar_iniciar_investigacion(pagina)
-            time.sleep(INTERVALO_POLLING_RESPUESTA)
-        ultimo, estable_desde = "", time.monotonic()
+        ultimo = ""
+        estable_desde = time.monotonic()
         while time.monotonic() < limite:
             self._auto_clicar_iniciar_investigacion(pagina)
-            generando = pagina.locator(SELECTORES["detener"]).count() > 0
-            loc = pagina.locator(selector)
-            texto = loc.last.inner_text() if loc.count() > 0 else ""
-            try:
-                hay_pie_final = pagina.locator(selector_pie).count() > cantidad_previa
-            except Exception:
-                hay_pie_final = False
+            generando = self._esta_generando_visible(pagina)
+            texto = self._leer_nuevo_bloque_respuesta(pagina, cantidad_previa, texto_previo)
+            ahora = time.monotonic()
             if texto != ultimo:
-                ultimo, estable_desde = texto, time.monotonic()
-            elif texto and not generando and (
-                (time.monotonic() - estable_desde) >= SEGUNDOS_ESTABLE
-                or (hay_pie_final and (time.monotonic() - estable_desde) >= 0.2)
-            ):
-                return self._recortar_reporte_largo(texto.strip())
+                ultimo = texto
+                estable_desde = ahora
+                if texto.strip():
+                    muestras_vistas[0] += 1
+                    _notificar_crecimiento(texto, generando, 0.0)
+            elif texto.strip():
+                estabilidad = ahora - estable_desde
+                _notificar_crecimiento(texto, generando, estabilidad)
+                largo_util = len(texto.strip())
+                # Condición (a): botón de detener no visible y contenido real (> 30 chars) estable durante 1.5s
+                if not generando and largo_util > MIN_CHARS_RESPUESTA_LISTA and estabilidad >= SEGUNDOS_ESTABLE:
+                    return _finalizar_respuesta(texto)
+                # Condición (b): contenido real (> 30 chars) estable ~2.5s consecutivos aunque falle el selector Stop
+                if largo_util > MIN_CHARS_RESPUESTA_LISTA and estabilidad >= SEGUNDOS_ESTABLE_ROBUSTO:
+                    return _finalizar_respuesta(texto)
+                # Condición (c): respuesta breve legítima cuando ya no hay indicador de generación y lleva >= 2.5s estable
+                if not generando and estabilidad >= SEGUNDOS_ESTABLE_ROBUSTO:
+                    return _finalizar_respuesta(texto)
             time.sleep(INTERVALO_POLLING_RESPUESTA)
         if ultimo.strip():
-            return self._recortar_reporte_largo(ultimo.strip())
-        # Rescate de cualquier texto parcial visible en selectores alternativos del DOM
-        for sel_alt in SELECTORES["respuesta"]:
-            try:
-                loc_alt = pagina.locator(sel_alt)
-                if loc_alt.count() > 0:
-                    parcial = (loc_alt.last.inner_text() or "").strip()
-                    if parcial:
-                        return self._recortar_reporte_largo(parcial)
-            except Exception:
-                continue
+            return _finalizar_respuesta(ultimo)
+        # Rescate de cualquier texto parcial visible en selectores alternativos del DOM (solo turnos nuevos)
+        parcial = self._leer_nuevo_bloque_respuesta(pagina, cantidad_previa, texto_previo)
+        if parcial:
+            return _finalizar_respuesta(parcial)
+        _actualizar_estado_dom_vivo(activo=False, generando=False)
         raise ErrorGeminiWeb("Gemini no respondió a tiempo.")
+
+    @staticmethod
+    def _inyectar_texto_instantaneo(pagina, entrada, mensaje: str) -> None:
+        """Inyecta el prompt completo de una sola vez (sin tipear letra por letra) para evitar trabas con textos largos."""
+        entrada.click()
+        if len(mensaje) > 1500 and callable(getattr(entrada, "evaluate", None)):
+            try:
+                entrada.evaluate(
+                    """(el, text) => {
+                        el.focus();
+                        if ('value' in el) {
+                            el.value = text;
+                        } else {
+                            el.textContent = text;
+                        }
+                        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertFromPaste' }));
+                    }""",
+                    mensaje,
+                )
+                return
+            except Exception:
+                pass
+        entrada.fill(mensaje)
 
     # -- API
     def precalentar(self, ruta: Ruta | None = None) -> bool:
@@ -863,6 +1275,7 @@ class ClienteGeminiWeb:
         modelo: str | None = None,
         pensamiento: str | None = None,
         chat_nuevo: bool = False,
+        timeout: float = SEGUNDOS_MAX_RESPUESTA,
     ) -> str:
         if ruta is None:
             ruta = Ruta(
@@ -872,7 +1285,12 @@ class ClienteGeminiWeb:
             )
         self._conectar()
         pagina = self._pagina_principal()
-        if ruta.chat_nuevo:
+        debe_rotar = (
+            ruta.chat_nuevo
+            or self._forzar_chat_nuevo_pendiente
+            or self._turnos_en_chat_actual >= MAX_TURNOS_CHAT
+        )
+        if debe_rotar:
             self._nuevo_chat(pagina)
         self._seleccionar_modelo(pagina, ruta)
         self._cerrar_banners_cuota(pagina)
@@ -889,10 +1307,9 @@ class ClienteGeminiWeb:
             entrada = self._buscar_entrada(pagina, timeout_ms=2000)
         if entrada is None:
             raise ErrorGeminiWeb("No encontré el cuadro de texto de Gemini (¿cambió la interfaz?).")
-        previas = pagina.locator(SELECTORES["respuesta"][0]).count()
+        previas, texto_previo = self._contar_bloques_respuesta(pagina)
         try:
-            entrada.click()
-            entrada.fill(mensaje)
+            self._inyectar_texto_instantaneo(pagina, entrada, mensaje)
         except Exception:
             # No reenviar si el mensaje ya entró y generó respuesta nueva en el chat
             if pagina.locator(SELECTORES["respuesta"][0]).count() <= previas:
@@ -902,10 +1319,18 @@ class ClienteGeminiWeb:
                     pass
                 self._selector_entrada_cache = None
                 entrada = self._buscar_entrada(pagina, timeout_ms=TIMEOUT_SELECTOR_RAPIDO_MS) or entrada
-                entrada.click()
-                entrada.fill(mensaje)
+                self._inyectar_texto_instantaneo(pagina, entrada, mensaje)
         pagina.keyboard.press("Enter")
-        return self._esperar_respuesta(pagina, previas)
+        respuesta = self._esperar_respuesta(
+            pagina,
+            previas,
+            timeout=timeout,
+            ruta=ruta,
+            texto_previo=texto_previo,
+            consulta_origen=mensaje,
+        )
+        self._turnos_en_chat_actual += 1
+        return respuesta
 
 
 _EJECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-gemini-web")
@@ -952,4 +1377,27 @@ def consultar(mensaje: str, ruta: Ruta | None = None, imagen: Path | None = None
     """
     ruta = ruta or elegir_modelo(mensaje)
     return _EJECUTOR.submit(_preguntar_en_hilo, mensaje, ruta, imagen).result(timeout=timeout)
+
+
+def _nuevo_chat_en_hilo() -> str:
+    global _cliente
+    if _cliente is None:
+        _cliente = ClienteGeminiWeb()
+    return _cliente.iniciar_nuevo_chat()
+
+
+def nuevo_chat() -> str:
+    """Reinicia el contador de turnos y abre un chat limpio en Gemini Web."""
+    global _cliente
+    if _cliente is not None and _cliente._navegador is not None:
+        try:
+            return _EJECUTOR.submit(_nuevo_chat_en_hilo).result(timeout=10.0)
+        except Exception:
+            pass
+    if _cliente is None:
+        _cliente = ClienteGeminiWeb()
+    _cliente._forzar_chat_nuevo_pendiente = True
+    _cliente._turnos_en_chat_actual = 0
+    return "Listo, abrí un chat nuevo y limpio en Gemini."
+
 

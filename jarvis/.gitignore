@@ -6,3 +6,6 @@ __pycache__/
 .venv/
 .venv-win/
 venv/
+datos/
+credentials.json
+token.json

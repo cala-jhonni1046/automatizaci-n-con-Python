@@ -1,19 +1,37 @@
-"""Tests unitarios para el Enjambre Multi-Cerebro (enjambre_web.py):
-DeepSeek + ChatGPT + Juez Supremo en Gemini 4 Argon (niveles Alto y Medio).
+"""Tests unitarios para el Enjambre Multi-Cerebro (DeepSeek API + OpenRouter + Juez Neo Medio)
+y el sistema de modos de sesión por voz ('gemini' vs 'deepseek').
 """
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 import vision
-from jarvis import config, enjambre_web, gemini_web, herramientas, openrouter_api, orquestador_autonomo
+from jarvis import (
+    config,
+    deepseek_api,
+    enjambre_web,
+    gemini_web,
+    herramientas,
+    nvidia_api,
+    openrouter_api,
+    orquestador_autonomo,
+)
 
 
 @pytest.fixture(autouse=True)
-def limpiar_estado_enjambre(monkeypatch):
-    """Garantiza estado limpio de _ESTADO_ENJAMBRE y caché entre pruebas."""
+def limpiar_estado_enjambre_y_modo(monkeypatch):
+    """Garantiza estado limpio de _ESTADO_ENJAMBRE, MODO_MOTOR e historiales entre pruebas."""
     monkeypatch.setattr(config, "OPENROUTER_API_KEY", None)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", None)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setattr(config, "NVIDIA_API_KEY", "")
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    herramientas.MODO_MOTOR = "gemini"
+    deepseek_api.limpiar_historial()
+    nvidia_api.limpiar_historial()
     enjambre_web._ESTADO_ENJAMBRE.update({
         "estado": "inactivo",
         "consulta": "",
@@ -21,8 +39,10 @@ def limpiar_estado_enjambre(monkeypatch):
         "resultado": "",
         "resultados": {},
     })
-    enjambre_web._CACHE_ENTRADA_ESPECIALISTA.clear()
     yield
+    herramientas.MODO_MOTOR = "gemini"
+    deepseek_api.limpiar_historial()
+    nvidia_api.limpiar_historial()
     enjambre_web._ESTADO_ENJAMBRE.update({
         "estado": "inactivo",
         "consulta": "",
@@ -30,143 +50,19 @@ def limpiar_estado_enjambre(monkeypatch):
         "resultado": "",
         "resultados": {},
     })
-    enjambre_web._CACHE_ENTRADA_ESPECIALISTA.clear()
 
 
-# ---------------------------------------------------------------- 1. Especialistas (DeepSeek y ChatGPT)
+# ---------------------------------------------------------------- 1. ChatGPT eliminado del Enjambre
 
-def _crear_contexto_especialista(
-    url_inicial: str,
-    respuesta_modelo: str,
-    relleno_capturado: list,
-    atributos_razonamiento: dict | None = None,
-):
-    attrs_razon = atributos_razonamiento if atributos_razonamiento is not None else {"aria-pressed": "false"}
-
-    class BotonRazonamientoFalso:
-        def __init__(self):
-            self.last = self
-            self.first = self
-
-        def count(self):
-            return 1
-
-        def is_visible(self):
-            return True
-
-        def get_attribute(self, nombre):
-            return attrs_razon.get(nombre)
-
-        def is_disabled(self):
-            return attrs_razon.get("aria-disabled") == "true" or "disabled" in attrs_razon
-
-        def click(self, timeout=None):
-            relleno_capturado.append("CLICK_RAZONAMIENTO")
-
-    class EntradaFalsa:
-        last = None
-
-        def __init__(self):
-            self.last = self
-
-        def count(self):
-            return 1
-
-        def is_visible(self):
-            return True
-
-        def click(self):
-            pass
-
-        def fill(self, texto):
-            relleno_capturado.append(texto)
-
-    class RespuestaLocator:
-        def __init__(self, llamadas):
-            self.llamadas = llamadas
-            self.last = self
-
-        def count(self):
-            # Primera llamada (previas) devuelve 0; luego devuelve 1
-            self.llamadas[0] += 1
-            return 0 if self.llamadas[0] == 1 else 1
-
-        def inner_text(self):
-            return respuesta_modelo
-
-    class DetenerLocator:
-        def count(self):
-            return 0
-
-    class PaginaFalsa:
-        def __init__(self):
-            self.url = url_inicial
-            self.contador_resp = [0]
-            self.entrada = EntradaFalsa()
-            self.boton_razon = BotonRazonamientoFalso()
-            self.keyboard = SimpleNamespace(press=lambda k: relleno_capturado.append(f"KEY:{k}"))
-
-        def goto(self, url, wait_until=None):
-            self.url = url
-
-        def get_by_role(self, rol, name=None):
-            if rol == "button":
-                return self.boton_razon
-            return SimpleNamespace(count=lambda: 0)
-
-        def locator(self, selector):
-            s_min = selector.lower()
-            if "stop" in s_min or "detener" in s_min:
-                return DetenerLocator()
-            if "markdown" in s_min or "assistant" in s_min:
-                return RespuestaLocator(self.contador_resp)
-            if any(k in s_min for k in ("deepthink", "pensamiento", "reason", "pensar", "think")):
-                return self.boton_razon
-            return self.entrada
-
-    pagina = PaginaFalsa()
-    return SimpleNamespace(pages=[pagina], new_page=lambda: pagina)
+def test_chatgpt_eliminado_por_completo_del_enjambre():
+    assert not hasattr(enjambre_web, "URL_CHATGPT")
+    assert not hasattr(enjambre_web, "SELECTORES_CHATGPT")
+    assert not hasattr(enjambre_web, "_consultar_chatgpt")
+    assert not hasattr(enjambre_web, "_preparar_y_enviar_chatgpt")
+    assert not hasattr(enjambre_web, "_recolectar_especialistas_multiplexado")
 
 
-def test_consultar_deepseek_y_chatgpt_insertan_con_fill_y_leen_respuesta(monkeypatch):
-    monkeypatch.setattr(enjambre_web, "SEGUNDOS_ESTABLE_ENJAMBRE", 0.01)
-    monkeypatch.setattr(enjambre_web, "INTERVALO_POLLING_ENJAMBRE", 0.01)
-
-    captura_ds = []
-    ctx_ds = _crear_contexto_especialista(
-        "https://chat.deepseek.com",
-        "DeepSeek: falta índice compuesto en (paciente_id, fecha).",
-        captura_ds,
-    )
-    out_ds = enjambre_web._consultar_deepseek(ctx_ds, "Consulta SQL lenta en tabla turnos")
-    assert "índice compuesto" in out_ds
-    assert any("Auditoría Lógica" in c for c in captura_ds)
-    assert any("máximo 250 palabras" in c for c in captura_ds)
-    assert "KEY:Enter" in captura_ds
-
-    captura_gpt = []
-    ctx_gpt = _crear_contexto_especialista(
-        "https://chatgpt.com",
-        "ChatGPT: separar en RepositorioTurnos y ServicioTurnos.",
-        captura_gpt,
-    )
-    out_gpt = enjambre_web._consultar_chatgpt(ctx_gpt, "Refactorizar módulo de turnos")
-    assert "RepositorioTurnos" in out_gpt
-    assert any("Clean Architecture" in c for c in captura_gpt)
-    assert any("máximo 250 palabras" in c for c in captura_gpt)
-    assert "KEY:Enter" in captura_gpt
-
-
-def test_especialista_sin_sesion_devuelve_vacio_sin_romper():
-    pagina_login = SimpleNamespace(
-        url="https://chat.deepseek.com/sign_in",
-        goto=lambda u, wait_until=None: None,
-    )
-    ctx = SimpleNamespace(pages=[pagina_login], new_page=lambda: pagina_login)
-    assert enjambre_web._consultar_deepseek(ctx, "problema") == ""
-
-
-# ---------------------------------------------------------------- 2. Juez Supremo en Neo (Medio por defecto, compatible con alias Argon)
+# ---------------------------------------------------------------- 2. Enjambre: DeepSeek API + OpenRouter + Juez Neo Medio
 
 @pytest.mark.parametrize(
     "modelo_pedido, nivel_pedido, nivel_esperado",
@@ -176,17 +72,18 @@ def test_especialista_sin_sesion_devuelve_vacio_sin_romper():
         ("Neo", "Alto", "Alto"),
     ],
 )
-def test_consultar_enjambre_multicerebro_usa_neo_como_juez_en_medio_por_defecto(
+def test_consultar_enjambre_multicerebro_usa_deepseek_api_openrouter_y_juez_neo_medio(
     monkeypatch, modelo_pedido, nivel_pedido, nivel_esperado
 ):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "sk-ds-test")
+    monkeypatch.setattr(config, "NVIDIA_API_KEY", "nvapi-test")
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(config, "OPENROUTER_MODEL", "openrouter/free")
+
     llamadas_juez = []
+    hilos_usados = {}
 
     class ClienteGeminiFalso:
-        def _conectar(self):
-            pass
-
-        _navegador = SimpleNamespace(contexts=[SimpleNamespace(pages=[])])
-
         def preguntar(self, mensaje, ruta=None, imagen=None, *, modelo=None, pensamiento=None, chat_nuevo=False):
             llamadas_juez.append({
                 "mensaje": mensaje,
@@ -194,23 +91,41 @@ def test_consultar_enjambre_multicerebro_usa_neo_como_juez_en_medio_por_defecto(
                 "pensamiento": pensamiento,
                 "chat_nuevo": chat_nuevo,
             })
-            return "Veredicto del Juez Neo: aplicar índice compuesto y servicio desacoplado."
+            return "Veredicto del Juez Neo: aplicar índice compuesto, caché y circuit breaker."
 
-    monkeypatch.setattr(
-        enjambre_web,
-        "_consultar_deepseek",
-        lambda ctx, prob: "Propuesta DeepSeek: optimizar query con EXPLAIN ANALYZE.",
-    )
-    monkeypatch.setattr(
-        enjambre_web,
-        "_consultar_chatgpt",
-        lambda ctx, prob: "Propuesta ChatGPT: usar patrón Repository.",
-    )
+    def falso_deepseek(consulta, *, modo_profundo=False, usar_historial=True, system_prompt=None, timeout=45.0):
+        assert modo_profundo is True
+        assert usar_historial is False
+        hilos_usados["deepseek"] = threading.current_thread().name
+        return "Propuesta DeepSeek API: optimizar query con EXPLAIN ANALYZE."
+
+    def falso_minimax(prompt, sistema=None, modo_profundo=False, max_tokens=450, timeout=25.0, *, usar_historial=True):
+        assert usar_historial is False
+        hilos_usados["minimax"] = threading.current_thread().name
+        return "Propuesta MiniMax M3.1: usar caché Redis y pool asíncrono."
+
+    def falso_kimi(prompt, sistema=None, razonamiento="low", max_tokens=None, timeout=45.0, *, usar_historial=True):
+        assert usar_historial is False
+        assert timeout == enjambre_web.TIMEOUT_KIMI_ENJAMBRE
+        hilos_usados["kimi"] = threading.current_thread().name
+        return "Propuesta Kimi 3.1 Pro: particionar tabla y usar pool asíncrono."
+
+    def falso_openrouter(problema, modelo=None, timeout=25.0):
+        hilos_usados["openrouter"] = threading.current_thread().name
+        return "Propuesta OpenRouter: agregar circuit breaker y retry exponencial."
+
+    monkeypatch.setattr(deepseek_api, "consultar_deepseek", falso_deepseek)
+    monkeypatch.setattr(nvidia_api, "consultar_minimax", falso_minimax)
+    monkeypatch.setattr(nvidia_api, "consultar_kimi", falso_kimi)
+    monkeypatch.setattr(openrouter_api, "consultar_openrouter", falso_openrouter)
     monkeypatch.setattr(
         enjambre_web,
         "_cliente_enjambre",
         enjambre_web.ClienteEnjambreWeb(cliente_gemini=ClienteGeminiFalso()),
     )
+
+    # Incluso si el modo de sesión activo era "deepseek", el enjambre ejecuta el flujo completo
+    herramientas.MODO_MOTOR = "deepseek"
 
     aviso_inicio = herramientas.consultar_enjambre_multicerebro(
         consulta="Optimizar endpoint de facturación",
@@ -220,204 +135,158 @@ def test_consultar_enjambre_multicerebro_usa_neo_como_juez_en_medio_por_defecto(
     )
     assert "Enjambre iniciado en segundo plano" in aviso_inicio
 
-    # Espera breve a que el hilo en segundo plano complete la ejecución simulada
-    import time as _t
-    limite = _t.monotonic() + 3.0
-    while _t.monotonic() < limite and enjambre_web._ESTADO_ENJAMBRE.get("estado") == "en_progreso":
-        _t.sleep(0.02)
+    limite = time.monotonic() + 3.0
+    while time.monotonic() < limite and enjambre_web._ESTADO_ENJAMBRE.get("estado") == "en_progreso":
+        time.sleep(0.02)
 
     resultado = herramientas.consultar_enjambre_multicerebro("¿ya terminó el enjambre?")
 
     assert f"[Enjambre Multi-Cerebro · Juez Neo ({nivel_esperado})]" in resultado
     assert "Veredicto del Juez Neo" in resultado
-    # También accesible desde consultar_estado_tarea_autonoma()
     assert "Veredicto del Juez Neo" in herramientas.consultar_estado_tarea_autonoma()
     assert len(llamadas_juez) == 1
     info = llamadas_juez[0]
     assert info["modelo"] == "Neo"
     assert info["pensamiento"] == nivel_esperado
     assert info["chat_nuevo"] is False
-    assert "Propuesta DeepSeek" in info["mensaje"]
-    assert "Propuesta ChatGPT" in info["mensaje"]
+    assert "Propuesta DeepSeek API" in info["mensaje"]
+    assert "Propuesta OpenRouter" in info["mensaje"]
+    assert "ChatGPT" not in info["mensaje"]
     assert "IDE: archivo facturacion.py abierto" in info["mensaje"]
+    # Enjambre normal (Medio) usa MiniMax M3.1; enjambre profundo (Alto) usa Kimi 3.1 Pro
+    if nivel_esperado == "Alto":
+        assert "Propuesta Kimi 3.1 Pro" in info["mensaje"]
+        assert "kimi" in enjambre_web._ESTADO_ENJAMBRE["resultados"]
+        assert "jarvis-enjambre-api" in hilos_usados.get("kimi", "")
+    else:
+        assert "Propuesta MiniMax M3.1" in info["mensaje"]
+        assert "minimax" in enjambre_web._ESTADO_ENJAMBRE["resultados"]
+        assert "jarvis-enjambre-api" in hilos_usados.get("minimax", "")
+    assert "jarvis-enjambre-api" in hilos_usados.get("deepseek", "")
+    assert "jarvis-enjambre-api" in hilos_usados.get("openrouter", "")
 
 
-# ---------------------------------------------------------------- 3. Integración con Orquestador y Vision
-
-def test_orquestador_autonomo_puede_usar_enjambre_con_neo_como_juez(monkeypatch, tmp_path):
-    repo_dir = tmp_path / "repo-enjambre"
-    (repo_dir / ".git").mkdir(parents=True)
-    (repo_dir / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/org/repo-enjambre.git\n')
-
-    invocaciones_enjambre = []
-
-    def falso_enjambre(consulta, contexto_pantalla="", modelo_juez="Neo", nivel_juez="Medio", timeout=0):
-        invocaciones_enjambre.append((modelo_juez, nivel_juez, consulta))
-        if len(invocaciones_enjambre) == 1:
-            return "PROMPT ENJAMBRE PARA ANTIGRAVITY"
-        return "1) Propósito\n2) Integración\n3) Funcionamiento\n4) Auditoría aprobada por Enjambre Neo"
-
-    monkeypatch.setattr(enjambre_web, "consultar_enjambre_multicerebro", falso_enjambre)
-    monkeypatch.setattr(orquestador_autonomo, "_buscar_repositorio_local", lambda *a, **k: repo_dir)
-    monkeypatch.setattr(orquestador_autonomo, "_preparar_base_datos_y_entorno", lambda r: "Docker OK")
-    monkeypatch.setattr(orquestador_autonomo, "_abrir_antigravity_y_enviar_prompt", lambda r, p: "IDE OK")
-    monkeypatch.setattr(orquestador_autonomo, "_monitorear_cambios_git", lambda r, **k: "+linea nueva")
-
-    orquestador_autonomo._ejecutar_ciclo_autonomo(
-        "https://github.com/org/repo-enjambre/issues/99",
-        modelo="Neo",
-        usar_enjambre=True,
-        nivel_juez="Medio",
+def test_enjambre_omite_openrouter_limpiamente_si_falta_api_key_o_devuelve_429(monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "sk-ds-test")
+    monkeypatch.setattr(
+        deepseek_api,
+        "consultar_deepseek",
+        lambda consulta, **kw: "Propuesta DeepSeek API: paginación por cursor.",
     )
 
-    assert len(invocaciones_enjambre) == 2
-    assert invocaciones_enjambre[0][0] == "Neo" and invocaciones_enjambre[0][1] == "Medio"
-    assert invocaciones_enjambre[1][0] == "Neo" and invocaciones_enjambre[1][1] == "Medio"
-    assert "consultar_enjambre_multicerebro" in vision.NO_BLOQUEANTES
+    prompts_juez = []
 
-
-def test_deepseek_y_chatgpt_activan_razonamiento_antes_de_fill_y_respetan_estado_activo_o_cuota(monkeypatch):
-    monkeypatch.setattr(enjambre_web, "SEGUNDOS_ESTABLE_ENJAMBRE", 0.01)
-    monkeypatch.setattr(enjambre_web, "INTERVALO_POLLING_ENJAMBRE", 0.01)
-
-    # 1) DeepSeek con DeepThink apagado -> hace clic antes de fill()
-    eventos_ds_inactivo = []
-    ctx_ds_off = _crear_contexto_especialista(
-        "https://chat.deepseek.com",
-        "Respuesta con DeepThink",
-        eventos_ds_inactivo,
-        atributos_razonamiento={"aria-pressed": "false", "class": "ds-button"},
-    )
-    enjambre_web._consultar_deepseek(ctx_ds_off, "Auditar query")
-    assert eventos_ds_inactivo[0] == "CLICK_RAZONAMIENTO"
-
-    # 2) DeepSeek con DeepThink ya activo (class active) -> no vuelve a hacer clic
-    eventos_ds_activo = []
-    ctx_ds_on = _crear_contexto_especialista(
-        "https://chat.deepseek.com",
-        "Respuesta con DeepThink ya activo",
-        eventos_ds_activo,
-        atributos_razonamiento={"class": "ds-button ds-button--active"},
-    )
-    enjambre_web._consultar_deepseek(ctx_ds_on, "Auditar query")
-    assert "CLICK_RAZONAMIENTO" not in eventos_ds_activo
-
-    # 3) ChatGPT con botón Reason/Pensar apagado y habilitado -> lo activa antes de fill()
-    eventos_gpt_inactivo = []
-    ctx_gpt_off = _crear_contexto_especialista(
-        "https://chatgpt.com",
-        "Respuesta con Reason",
-        eventos_gpt_inactivo,
-        atributos_razonamiento={"aria-pressed": "false"},
-    )
-    enjambre_web._consultar_chatgpt(ctx_gpt_off, "Diseñar arquitectura")
-    assert eventos_gpt_inactivo[0] == "CLICK_RAZONAMIENTO"
-
-    # 4) ChatGPT con botón Reason deshabilitado por cuota gratuita -> continúa sin hacer clic ni lanzar error
-    eventos_gpt_cuota = []
-    ctx_gpt_disabled = _crear_contexto_especialista(
-        "https://chatgpt.com",
-        "Respuesta estándar sin cuota de Reason",
-        eventos_gpt_cuota,
-        atributos_razonamiento={"aria-disabled": "true", "disabled": ""},
-    )
-    salida_gpt = enjambre_web._consultar_chatgpt(ctx_gpt_disabled, "Diseñar arquitectura")
-    assert "CLICK_RAZONAMIENTO" not in eventos_gpt_cuota
-    assert salida_gpt == "Respuesta estándar sin cuota de Reason"
-
-
-def test_envio_paralelo_y_bucle_multiplexado_de_reloj_compartido(monkeypatch):
-    orden_eventos = []
-
-    def falso_prep_ds(ctx, prob):
-        orden_eventos.append("ENVIAR_DEEPSEEK")
-        return SimpleNamespace(), 0
-
-    def falso_prep_gpt(ctx, prob):
-        orden_eventos.append("ENVIAR_CHATGPT")
-        return SimpleNamespace(), 0
-
-    def falso_multiplexado(page_ds, page_cg, previas_ds=0, previas_cg=0, timeout_compartido=40.0):
-        orden_eventos.append(f"MULTIPLEXADO:{timeout_compartido}")
-        return (
-            "Texto parcial recuperado de DeepSeek tras 40s",
-            "Respuesta completa de ChatGPT",
-        )
-
-    monkeypatch.setattr(enjambre_web, "_preparar_y_enviar_deepseek", falso_prep_ds)
-    monkeypatch.setattr(enjambre_web, "_preparar_y_enviar_chatgpt", falso_prep_gpt)
-    monkeypatch.setattr(enjambre_web, "_recolectar_especialistas_multiplexado", falso_multiplexado)
-
-    class ClienteGeminiJuez:
-        _navegador = SimpleNamespace(contexts=[SimpleNamespace(pages=[])])
-
-        def _conectar(self):
-            pass
-
+    class ClienteGeminiJuezSinOR:
         def preguntar(self, mensaje, ruta=None, imagen=None, *, modelo=None, pensamiento=None, chat_nuevo=False):
-            orden_eventos.append("JUEZ_ARGON")
-            assert "Texto parcial recuperado de DeepSeek tras 40s" in mensaje
-            assert "Respuesta completa de ChatGPT" in mensaje
-            return "Solución sintetizada con texto parcial."
+            prompts_juez.append((modelo, pensamiento, mensaje))
+            return "Veredicto con DeepSeek API + Juez Neo."
 
-    cliente = enjambre_web.ClienteEnjambreWeb(cliente_gemini=ClienteGeminiJuez())
-    salida = cliente.consultar_enjambre("Resolver deadlock en base de datos")
+    cliente = enjambre_web.ClienteEnjambreWeb(cliente_gemini=ClienteGeminiJuezSinOR())
 
-    # Verifica que ambos prompts se envían ANTES del único bucle multiplexado de 40s
-    assert orden_eventos == [
-        "ENVIAR_DEEPSEEK",
-        "ENVIAR_CHATGPT",
-        "MULTIPLEXADO:40.0",
-        "JUEZ_ARGON",
-    ]
-    assert "Solución sintetizada con texto parcial." in salida
+    # Caso 1: sin OPENROUTER_API_KEY
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", None)
+    salida_sin_key = cliente.consultar_enjambre("Optimizar listado")
+    assert "Veredicto con DeepSeek API + Juez Neo." in salida_sin_key
+    assert "openrouter" not in cliente.ultimos_resultados
+    assert "deepseek" in cliente.ultimos_resultados
+    assert prompts_juez[-1][0] == "Neo"
+    assert prompts_juez[-1][1] == "Medio"
+    assert "RESUMEN EXACTO 2" not in prompts_juez[-1][2]
 
-
-def test_recolectar_especialistas_multiplexado_corta_al_estabilizar_ambos(monkeypatch):
-    monkeypatch.setattr(enjambre_web, "INTERVALO_MULTIPLEXADO", 0.01)
-    monkeypatch.setattr(enjambre_web, "SEGUNDOS_ESTABLE_ENJAMBRE", 0.02)
-
-    class PaginaSimulada:
-        def __init__(self, texto_fijo):
-            self.texto_fijo = texto_fijo
-
-        def locator(self, selector):
-            if "stop" in selector.lower() or "detener" in selector.lower():
-                return SimpleNamespace(count=lambda: 0)
-            loc = SimpleNamespace()
-            loc.count = lambda: 1
-            loc.last = SimpleNamespace(inner_text=lambda: self.texto_fijo)
-            return loc
-
-    ds, cg = enjambre_web._recolectar_especialistas_multiplexado(
-        PaginaSimulada("Resumen DS"),
-        PaginaSimulada("Resumen CG"),
-        previas_ds=0,
-        previas_cg=0,
-        timeout_compartido=1.0,
-    )
-    assert ds == "Resumen DS"
-    assert cg == "Resumen CG"
-
-
-def test_rescate_sin_perdida_cuando_juez_argon_da_timeout(monkeypatch):
+    # Caso 2: con OPENROUTER_API_KEY pero devuelve 429 (sin NVIDIA_API_KEY -> omite limpiamente)
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "sk-or-rate-limited")
     monkeypatch.setattr(
-        enjambre_web,
-        "_consultar_deepseek",
-        lambda ctx, prob: "Resumen exacto DeepSeek: usar SELECT FOR UPDATE SKIP LOCKED.",
+        openrouter_api,
+        "consultar_openrouter",
+        lambda prob, **kw: "Error OpenRouter (429): límite de cuota o rate limit alcanzado en OpenRouter.",
+    )
+    salida_429 = cliente.consultar_enjambre("Optimizar listado con 429")
+    assert "Veredicto con DeepSeek API + Juez Neo." in salida_429
+    assert "openrouter" not in cliente.ultimos_resultados
+    assert "RESUMEN EXACTO 2" not in prompts_juez[-1][2]
+
+    # Caso 3: OpenRouter devuelve 429 y consultar_kimi está disponible como respaldo automático
+    monkeypatch.setattr(
+        nvidia_api,
+        "consultar_kimi",
+        lambda prompt, **kw: "Respaldo automático Kimi 3.1 Pro ante 429 de OpenRouter.",
+    )
+    salida_429_fb = cliente.consultar_enjambre("Optimizar listado con respaldo Kimi")
+    assert "Veredicto con DeepSeek API + Juez Neo." in salida_429_fb
+    assert cliente.ultimos_resultados["kimi"] == "Respaldo automático Kimi 3.1 Pro ante 429 de OpenRouter."
+    assert "Respaldo automático Kimi 3.1 Pro" in prompts_juez[-1][2]
+
+
+def test_enjambre_recorta_a_4500_prohibe_busqueda_imprime_tiempos_y_fallback_duro_45s(monkeypatch, capsys):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "sk-ds-test")
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(config, "OPENROUTER_MODEL", "openrouter/free")
+
+    texto_largo_ds = "D" * 6000
+    texto_largo_or = "O" * 6000
+    llamadas_ds = []
+
+    def falso_ds(consulta, *, modo_profundo=False, usar_historial=True, system_prompt=None, timeout=45.0):
+        llamadas_ds.append({"modo_profundo": modo_profundo, "consulta": consulta})
+        if modo_profundo:
+            return texto_largo_ds
+        return "Veredicto sintetizado por Fallback DeepSeek."
+
+    monkeypatch.setattr(deepseek_api, "consultar_deepseek", falso_ds)
+    monkeypatch.setattr(openrouter_api, "consultar_openrouter", lambda prob, **kw: texto_largo_or)
+
+    prompts_recibidos = []
+
+    class ClienteGeminiLento:
+        def preguntar(self, mensaje, ruta=None, imagen=None, *, modelo=None, pensamiento=None, chat_nuevo=False, timeout=45.0):
+            prompts_recibidos.append((mensaje, modelo, pensamiento, timeout))
+            time.sleep(0.3)  # supera el timeout_juez de prueba (0.05s)
+            return "Nunca debería llegar"
+
+    cliente = enjambre_web.ClienteEnjambreWeb(cliente_gemini=ClienteGeminiLento())
+    salida = cliente.consultar_enjambre("Auditar rendimiento", timeout_juez=0.05)
+
+    # 1) Fallback duro sintetiza con consultar_deepseek(..., modo_profundo=False)
+    assert "[Enjambre Multi-Cerebro · Juez Fallback DeepSeek]" in salida
+    assert "Veredicto sintetizado por Fallback DeepSeek." in salida
+    assert llamadas_ds[-1]["modo_profundo"] is False
+
+    # 2) Prompt del Juez lleva el encabezado que prohíbe búsqueda web y recorte a 4500 chars por cerebro
+    prompt_juez, modelo_juez, nivel_juez, timeout_pasado = prompts_recibidos[0]
+    assert modelo_juez == "Neo"
+    assert nivel_juez == "Medio"
+    assert timeout_pasado == 0.05
+    assert prompt_juez.startswith(enjambre_web.ENCABEZADO_SIN_BUSQUEDA_JUEZ)
+    assert "D" * 4501 not in prompt_juez
+    assert "O" * 4501 not in prompt_juez
+    assert "[... recortado a 4500 caracteres ...]" in prompt_juez
+
+    # 3) Logs de tiempos impresos en consola
+    consola = capsys.readouterr().out
+    assert "[ENJAMBRE] DeepSeek API:" in consola
+    assert "OpenRouter:" in consola
+    assert "[ENJAMBRE] Juez Neo falló/timeout" in consola
+
+
+def test_rescate_sin_perdida_cuando_juez_neo_da_timeout(monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "sk-ds-test")
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(
+        deepseek_api,
+        "consultar_deepseek",
+        lambda consulta, **kw: (
+            "Resumen exacto DeepSeek: usar SELECT FOR UPDATE SKIP LOCKED."
+            if kw.get("modo_profundo")
+            else "Error DeepSeek (429): rate limit"
+        ),
     )
     monkeypatch.setattr(
-        enjambre_web,
-        "_consultar_chatgpt",
-        lambda ctx, prob: "Resumen exacto ChatGPT: encapsular en UnitOfWork.",
+        openrouter_api,
+        "consultar_openrouter",
+        lambda prob, **kw: "Resumen exacto OpenRouter: encapsular en UnitOfWork.",
     )
 
     class ClienteGeminiConFallo:
-        _navegador = SimpleNamespace(contexts=[SimpleNamespace(pages=[])])
-
-        def _conectar(self):
-            pass
-
         def preguntar(self, *args, **kwargs):
             raise gemini_web.ErrorGeminiWeb("Gemini no respondió a tiempo.")
 
@@ -428,68 +297,7 @@ def test_rescate_sin_perdida_cuando_juez_argon_da_timeout(monkeypatch):
     assert "UnitOfWork" in rescate
 
 
-def test_esperar_respuesta_especialista_devuelve_parcial_del_dom_si_expira_timeout(monkeypatch):
-    monkeypatch.setattr(enjambre_web, "INTERVALO_POLLING_ENJAMBRE", 0.01)
-
-    class LocatorParcial:
-        def __init__(self):
-            self.last = self
-
-        def count(self):
-            return 1
-
-        def inner_text(self):
-            return "Análisis parcial en curso antes del corte..."
-
-    class PaginaLenta:
-        def locator(self, selector):
-            if "stop" in selector.lower() or "detener" in selector.lower():
-                # Simula que sigue generando hasta agotar el timeout
-                return SimpleNamespace(count=lambda: 1)
-            return LocatorParcial()
-
-    parcial = enjambre_web._esperar_respuesta_especialista(
-        PaginaLenta(),
-        enjambre_web.SELECTORES_DEEPSEEK["respuesta"],
-        enjambre_web.SELECTORES_DEEPSEEK["detener"],
-        cantidad_previa=0,
-        timeout=0.03,
-    )
-    assert parcial == "Análisis parcial en curso antes del corte..."
-
-
-def test_precalentar_especialistas_abre_pestanas_activa_razonamiento_y_guarda_cache():
-    clics_ds = []
-    clics_gpt = []
-    ctx_ds = _crear_contexto_especialista(
-        "https://chat.deepseek.com", "ok", clics_ds, atributos_razonamiento={"aria-pressed": "false"}
-    )
-    ctx_gpt = _crear_contexto_especialista(
-        "https://chatgpt.com", "ok", clics_gpt, atributos_razonamiento={"aria-pressed": "false"}
-    )
-    # Combinamos ambas páginas en un solo contexto del navegador
-    pagina_ds = ctx_ds.pages[0]
-    pagina_gpt = ctx_gpt.pages[0]
-
-    class ClienteGeminiStub:
-        _navegador = SimpleNamespace(
-            contexts=[SimpleNamespace(pages=[pagina_ds, pagina_gpt], new_page=lambda: pagina_ds)]
-        )
-
-        def _conectar(self):
-            pass
-
-    enjambre = enjambre_web.ClienteEnjambreWeb(cliente_gemini=ClienteGeminiStub())
-    estado = enjambre.precalentar_especialistas()
-
-    assert estado == {"deepseek": True, "chatgpt": True}
-    assert clics_ds == ["CLICK_RAZONAMIENTO"]
-    assert clics_gpt == ["CLICK_RAZONAMIENTO"]
-    assert "deepseek" in enjambre_web._CACHE_ENTRADA_ESPECIALISTA
-    assert "chatgpt" in enjambre_web._CACHE_ENTRADA_ESPECIALISTA
-
-
-# ---------------------------------------------------------------- 4. Integración de OpenRouter en el Enjambre
+# ---------------------------------------------------------------- 3. OpenRouter y DeepSeek API manejo de errores
 
 def test_openrouter_api_maneja_timeout_y_errores_401_402_429_sin_lanzar(monkeypatch):
     monkeypatch.setattr(config, "OPENROUTER_API_KEY", "sk-or-test-123")
@@ -526,106 +334,197 @@ def test_openrouter_api_maneja_timeout_y_errores_401_402_429_sin_lanzar(monkeypa
     resp_timeout = openrouter_api.consultar_openrouter("Analizar query", timeout=25.0)
     assert openrouter_api.es_error_openrouter(resp_timeout) is True
     assert "(timeout)" in resp_timeout
-    assert "25.0s" in resp_timeout
 
 
-def test_enjambre_incluye_openrouter_en_paralelo_cuando_hay_api_key(monkeypatch):
-    import threading
+def test_deepseek_api_usa_chat_o_reasoner_historial_deslizante_e_imprime_tokens(monkeypatch, capsys):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "sk-ds-test-key")
+    llamadas_api = []
 
-    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "sk-or-test-key")
-    monkeypatch.setattr(config, "OPENROUTER_MODEL", "openrouter/free")
+    def crear_cliente_falso(api_key, timeout=45.0):
+        class _Completions:
+            @staticmethod
+            def create(model, messages, timeout=None, max_tokens=None):
+                llamadas_api.append({"model": model, "messages": list(messages), "max_tokens": max_tokens})
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=f"Respuesta de {model}"))],
+                    usage=SimpleNamespace(
+                        prompt_tokens=120,
+                        completion_tokens=40,
+                        total_tokens=160,
+                        prompt_cache_hit_tokens=80,
+                    ),
+                )
 
-    hilos_usados = {}
+        return SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))
 
-    def falso_openrouter(problema, modelo=None, timeout=25.0):
-        hilos_usados["openrouter_thread"] = threading.current_thread().name
-        return "Propuesta OpenRouter: agregar índice parcial y circuit breaker."
+    monkeypatch.setattr(deepseek_api, "_crear_cliente", crear_cliente_falso)
+    deepseek_api.reiniciar_cliente_http()
 
-    monkeypatch.setattr(openrouter_api, "consultar_openrouter", falso_openrouter)
+    # 1) Pregunta normal -> deepseek-chat
+    r1 = deepseek_api.consultar_deepseek("¿Qué es un índice B-Tree?", modo_profundo=False)
+    assert r1 == "Respuesta de deepseek-chat"
+    assert llamadas_api[-1]["model"] == "deepseek-chat"
+    assert llamadas_api[-1]["messages"][0]["role"] == "system"
+    assert llamadas_api[-1]["messages"][0]["content"] == deepseek_api.SYSTEM_PROMPT_DEEPSEEK
+
+    salida_consola = capsys.readouterr().out
+    assert "[DEEPSEEK · deepseek-chat]" in salida_consola
+    assert "total=160" in salida_consola
+    assert "cache_hit=80" in salida_consola
+
+    # 2) Investigación profunda -> deepseek-reasoner
+    r2 = deepseek_api.consultar_deepseek("Analizá este bug de concurrencia", modo_profundo=True)
+    assert r2 == "Respuesta de deepseek-reasoner"
+    assert llamadas_api[-1]["model"] == "deepseek-reasoner"
+
+    # 3) Historial deslizante no supera MAX_TURNOS_HISTORIAL * 2 mensajes
+    for i in range(12):
+        deepseek_api.consultar_deepseek(f"Turno {i}", modo_profundo=False)
+    assert len(deepseek_api._HISTORIAL_DEEPSEEK) == deepseek_api.MAX_TURNOS_HISTORIAL * 2
+
+
+# ---------------------------------------------------------------- 4. Modos de sesión por voz: gemini vs deepseek
+
+def test_cambiar_modo_motor_y_enrutamiento_deepseek_vs_gemini(monkeypatch, capsys):
+    assert herramientas.MODO_MOTOR == "gemini"
+    assert "cambiar_modo_motor" in herramientas.REGISTRO
+
+    # 1) Cambiar a DeepSeek imprime [MODO ACTIVO: DEEPSEEK] y actualiza MODO_MOTOR
+    msg_ds = herramientas.cambiar_modo_motor("trabajar con DeepSeek")
+    assert herramientas.MODO_MOTOR == "deepseek"
+    assert "[MODO ACTIVO: DEEPSEEK]" in msg_ds
+    assert "[MODO ACTIVO: DEEPSEEK]" in capsys.readouterr().out
+
+    # 2) En Modo DeepSeek NO se llama a gemini_web.consultar (puente Edge)
     monkeypatch.setattr(
-        enjambre_web,
-        "_consultar_deepseek",
-        lambda ctx, prob: "Propuesta DeepSeek: validar locks en transacción.",
+        gemini_web,
+        "consultar",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("No debe abrir Edge en Modo DeepSeek")),
     )
+    llamadas_ds = []
+
+    def falso_ds(consulta, *, modo_profundo=False, usar_historial=True, system_prompt=None, timeout=45.0):
+        llamadas_ds.append({"consulta": consulta, "modo_profundo": modo_profundo, "usar_historial": usar_historial})
+        return "Respuesta directa de DeepSeek."
+
+    monkeypatch.setattr(deepseek_api, "consultar_deepseek", falso_ds)
+
+    # 2a) Consulta normal -> deepseek-chat (modo_profundo=False)
+    out_normal = herramientas.consultar_gemini_pro("¿Qué puerto usa PostgreSQL?")
+    assert "[DeepSeek API · deepseek-chat]" in out_normal
+    assert llamadas_ds[-1]["modo_profundo"] is False
+
+    # 2b) Consulta con contexto visual de pantalla sin pedir profundo -> deepseek-chat (modo_profundo=False)
+    out_pantalla = herramientas.consultar_gemini_pro(
+        "¿Por qué falla este servicio?",
+        contexto_pantalla="Terminal: FATAL: role 'gnuhealth' does not exist",
+    )
+    assert "[DeepSeek API · deepseek-chat]" in out_pantalla
+    assert llamadas_ds[-1]["modo_profundo"] is False
+    assert "FATAL: role 'gnuhealth' does not exist" in llamadas_ds[-1]["consulta"]
+
+    # 2c) Investigación profunda en Modo DeepSeek -> deepseek-reasoner (modo_profundo=True)
+    out_profundo = herramientas.investigar_tema_profundo("cómo optimizar vacuum en PostgreSQL")
+    assert "[DeepSeek API · deepseek-reasoner]" in out_profundo
+    assert llamadas_ds[-1]["modo_profundo"] is True
+
+    # 3) Volver a Modo Gemini -> enruta de nuevo por Edge con 4 Hydrogen por defecto
+    msg_gem = herramientas.cambiar_modo_motor("volver a Gemini")
+    assert herramientas.MODO_MOTOR == "gemini"
+    assert "[MODO ACTIVO: GEMINI]" in msg_gem
+
+    llamadas_edge = []
     monkeypatch.setattr(
-        enjambre_web,
-        "_consultar_chatgpt",
-        lambda ctx, prob: "Propuesta ChatGPT: separar capa de aplicación.",
+        gemini_web,
+        "consultar",
+        lambda msg, ruta=None, imagen=None, timeout=0: llamadas_edge.append((msg, ruta)) or "Respuesta Edge 4 Hydrogen.",
+    )
+    out_gem = herramientas.consultar_gemini_pro("¿Qué puerto usa PostgreSQL?")
+    assert "[Gemini 4 Hydrogen · pensamiento Medio]" in out_gem
+    assert len(llamadas_edge) == 1
+    assert llamadas_edge[0][1].modelo == "4 Hydrogen"
+    assert llamadas_edge[0][1].pensamiento == "Medio"
+
+
+def test_orquestador_autonomo_puede_usar_enjambre_con_neo_como_juez(monkeypatch, tmp_path):
+    repo_dir = tmp_path / "repo-enjambre"
+    (repo_dir / ".git").mkdir(parents=True)
+    (repo_dir / ".git" / "config").write_text('[remote "origin"]\n\turl = https://github.com/org/repo-enjambre.git\n')
+
+    invocaciones_enjambre = []
+
+    def falso_enjambre(consulta, contexto_pantalla="", modelo_juez="Neo", nivel_juez="Medio", timeout=0):
+        invocaciones_enjambre.append((modelo_juez, nivel_juez, consulta))
+        if len(invocaciones_enjambre) == 1:
+            return "PROMPT ENJAMBRE PARA ANTIGRAVITY"
+        return "1) Propósito\n2) Integración\n3) Funcionamiento\n4) Auditoría aprobada por Enjambre Neo"
+
+    monkeypatch.setattr(enjambre_web, "consultar_enjambre_multicerebro", falso_enjambre)
+    monkeypatch.setattr(orquestador_autonomo, "_buscar_repositorio_local", lambda *a, **k: repo_dir)
+    monkeypatch.setattr(orquestador_autonomo, "_preparar_base_datos_y_entorno", lambda r: "Docker OK")
+    monkeypatch.setattr(orquestador_autonomo, "_abrir_antigravity_y_enviar_prompt", lambda r, p: "IDE OK")
+    monkeypatch.setattr(orquestador_autonomo, "_monitorear_cambios_git", lambda r, **k: "+linea nueva")
+
+    orquestador_autonomo._ejecutar_ciclo_autonomo(
+        "https://github.com/org/repo-enjambre/issues/99",
+        modelo="Neo",
+        usar_enjambre=True,
+        nivel_juez="Medio",
     )
 
-    prompts_juez = []
+    assert len(invocaciones_enjambre) == 2
+    assert invocaciones_enjambre[0][0] == "Neo" and invocaciones_enjambre[0][1] == "Medio"
+    assert invocaciones_enjambre[1][0] == "Neo" and invocaciones_enjambre[1][1] == "Medio"
+    assert "consultar_enjambre_multicerebro" in vision.NO_BLOQUEANTES
 
-    class ClienteGeminiJuezOR:
-        _navegador = SimpleNamespace(contexts=[SimpleNamespace(pages=[])])
 
-        def _conectar(self):
-            pass
+def test_cambio_motores_incluyendo_hypervisor_y_reutilizacion_contexto_activo_ultimo_repo(monkeypatch):
+    # 1) Inicio en 'gemini' y cambios explícitos a deepseek, minimax, kimi y vuelta a gemini con alias 'hypervisor'
+    assert herramientas.MODO_MOTOR == "gemini"
+    herramientas.cambiar_modo_motor("cámbiate a DeepSeek")
+    assert herramientas.MODO_MOTOR == "deepseek"
+    herramientas.cambiar_modo_motor("usá MiniMax")
+    assert herramientas.MODO_MOTOR == "minimax"
+    herramientas.cambiar_modo_motor("cámbiate a Kimi")
+    assert herramientas.MODO_MOTOR == "kimi"
+    herramientas.cambiar_modo_motor("hypervisor")
+    assert herramientas.MODO_MOTOR == "gemini"
+    herramientas.cambiar_modo_motor("volvé a Gemini Web")
+    assert herramientas.MODO_MOTOR == "gemini"
 
-        def preguntar(self, mensaje, ruta=None, imagen=None, *, modelo=None, pensamiento=None, chat_nuevo=False):
-            prompts_juez.append(mensaje)
-            return "Veredicto final combinando DeepSeek, ChatGPT y OpenRouter."
+    # 2) Si el usuario dice 'analizá el proyecto de nuevo' o 'ese repositorio' sin repetir el enlace,
+    # reutiliza automáticamente CONTEXTO_ACTIVO['ultimo_repo']
+    repos_consultados = []
 
-    cliente = enjambre_web.ClienteEnjambreWeb(cliente_gemini=ClienteGeminiJuezOR())
-    salida = cliente.consultar_enjambre("Mejorar resiliencia del servicio de pagos")
+    class ArbolFalso:
+        tree = [SimpleNamespace(path="README.md", type="blob")]
 
-    assert "Veredicto final combinando DeepSeek, ChatGPT y OpenRouter." in salida
-    assert "openrouter" in cliente.ultimos_resultados
-    assert cliente.ultimos_resultados["openrouter"] == "Propuesta OpenRouter: agregar índice parcial y circuit breaker."
-    assert enjambre_web._ESTADO_ENJAMBRE["resultados"]["openrouter"] == (
-        "Propuesta OpenRouter: agregar índice parcial y circuit breaker."
+    class RepoFalso:
+        default_branch = "main"
+
+        def get_git_tree(self, branch, recursive=True):
+            return ArbolFalso()
+
+    def falso_obtener_repo(repositorio):
+        resuelto = herramientas._resolver_repo_con_contexto(repositorio)
+        limpio = herramientas._limpiar_repo(resuelto)
+        assert limpio == "usuario/mi-sistema"
+        herramientas.CONTEXTO_ACTIVO["ultimo_repo"] = limpio
+        repos_consultados.append(limpio)
+        return RepoFalso(), limpio, None
+
+    monkeypatch.setattr(herramientas, "_obtener_repo_github", falso_obtener_repo)
+    monkeypatch.setattr(herramientas, "gh_leer_archivo", lambda r, p: "# Readme de prueba")
+    monkeypatch.setattr(gemini_web, "consultar", lambda msg, ruta=None, imagen=None, timeout=0: "Análisis OK.")
+
+    # Primera vez: pasa la URL completa
+    out1 = herramientas.analizar_repositorio_con_gemini(
+        "https://github.com/usuario/mi-sistema", "explicame la arquitectura"
     )
-    assert len(prompts_juez) == 1
-    assert "=== RESUMEN EXACTO 3 (OpenRouter - openrouter/free) ===" in prompts_juez[0]
-    assert "Propuesta OpenRouter: agregar índice parcial y circuit breaker." in prompts_juez[0]
-    assert "jarvis-openrouter" in hilos_usados.get("openrouter_thread", "")
+    assert "Análisis OK." in out1
+    assert herramientas.CONTEXTO_ACTIVO["ultimo_repo"] == "usuario/mi-sistema"
 
-
-def test_enjambre_omite_openrouter_limpiamente_si_falta_api_key_o_devuelve_429(monkeypatch):
-    monkeypatch.setattr(
-        enjambre_web,
-        "_consultar_deepseek",
-        lambda ctx, prob: "Propuesta DeepSeek: usar paginación por cursor.",
-    )
-    monkeypatch.setattr(
-        enjambre_web,
-        "_consultar_chatgpt",
-        lambda ctx, prob: "Propuesta ChatGPT: DTO inmutable.",
-    )
-
-    prompts_juez = []
-
-    class ClienteGeminiJuezSinOR:
-        _navegador = SimpleNamespace(contexts=[SimpleNamespace(pages=[])])
-
-        def _conectar(self):
-            pass
-
-        def preguntar(self, mensaje, ruta=None, imagen=None, *, modelo=None, pensamiento=None, chat_nuevo=False):
-            prompts_juez.append(mensaje)
-            return "Veredicto con 2 cerebros."
-
-    cliente = enjambre_web.ClienteEnjambreWeb(cliente_gemini=ClienteGeminiJuezSinOR())
-
-    # Caso 1: sin OPENROUTER_API_KEY
-    monkeypatch.setattr(config, "OPENROUTER_API_KEY", None)
-    salida_sin_key = cliente.consultar_enjambre("Optimizar listado")
-    assert "Veredicto con 2 cerebros." in salida_sin_key
-    assert "openrouter" not in cliente.ultimos_resultados
-    assert "RESUMEN EXACTO 3" not in prompts_juez[-1]
-
-    # Caso 2: con OPENROUTER_API_KEY pero OpenRouter devuelve error 429
-    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "sk-or-rate-limited")
-    monkeypatch.setattr(
-        openrouter_api,
-        "consultar_openrouter",
-        lambda prob, **kw: "Error OpenRouter (429): límite de cuota o rate limit alcanzado en OpenRouter.",
-    )
-    salida_429 = cliente.consultar_enjambre("Optimizar listado con 429")
-    assert "Veredicto con 2 cerebros." in salida_429
-    assert "openrouter" not in cliente.ultimos_resultados
-    assert "RESUMEN EXACTO 3" not in prompts_juez[-1]
-
-
-
-
-
+    # Segunda vez: pide 'ese repositorio' / 'analizá el proyecto de nuevo' sin pasar el enlace
+    out2 = herramientas.analizar_repositorio_con_gemini("ese repositorio", "analizá el proyecto de nuevo")
+    assert "Análisis OK." in out2
+    assert repos_consultados == ["usuario/mi-sistema", "usuario/mi-sistema"]

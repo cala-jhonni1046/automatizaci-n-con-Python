@@ -45,8 +45,55 @@ EDGE_PERFIL_JARVIS: str = os.getenv("JARVIS_EDGE_PERFIL", r"C:\EdgeJarvisProfile
 OPENROUTER_API_KEY: str | None = (os.getenv("OPENROUTER_API_KEY") or "").strip() or None
 OPENROUTER_MODEL: str = (os.getenv("OPENROUTER_MODEL") or "openrouter/free").strip() or "openrouter/free"
 
+# DeepSeek API oficial (modo de sesión 'deepseek' y especialista del Enjambre Multi-Cerebro).
+DEEPSEEK_API_KEY: str | None = (os.getenv("DEEPSEEK_API_KEY") or "").strip() or None
+DEEPSEEK_MODEL_CHAT: str = (os.getenv("DEEPSEEK_MODEL_CHAT") or "deepseek-chat").strip() or "deepseek-chat"
+DEEPSEEK_MODEL_REASONER: str = (
+    (os.getenv("DEEPSEEK_MODEL_REASONER") or "deepseek-reasoner").strip() or "deepseek-reasoner"
+)
+
+# NVIDIA NIM - Kimi K3.1 Pro y MiniMax M3.1 Flash (modos de sesión 'kimi'/'minimax' y Enjambre).
+NVIDIA_API_KEY: str = (os.getenv("NVIDIA_API_KEY") or "").strip()
+NVIDIA_BASE_URL: str = (
+    (os.getenv("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1").strip()
+    or "https://integrate.api.nvidia.com/v1"
+)
+NVIDIA_MODEL_KIMI: str = (
+    (os.getenv("NVIDIA_MODEL_KIMI") or "moonshotai/kimi-k3.1-pro").strip()
+    or "moonshotai/kimi-k3.1-pro"
+)
+NVIDIA_MODEL_MINIMAX: str = (
+    (os.getenv("NVIDIA_MODEL_MINIMAX") or "minimaxai/minimax-m3.1-flash").strip()
+    or "minimaxai/minimax-m3.1-flash"
+)
+
 ARCHIVO_CONTACTOS = RAIZ / "contactos.json"
 ARCHIVO_LOG = RAIZ / "jarvis.log"
+
+# Caché local en SQLite (72 horas por defecto, tope de 200 registros con auto_vacuum=FULL).
+CACHE_TTL_HORAS: float = float(os.getenv("CACHE_TTL_HORAS", "72") or "72")
+CACHE_MAX_REGISTROS: int = int(os.getenv("CACHE_MAX_REGISTROS", "200") or "200")
+ARCHIVO_CACHE_SQLITE: Path = RAIZ / "datos" / "cache_consultas.sqlite"
+
+# Google Drive / Google Docs (memoria on-demand de investigaciones).
+GOOGLE_DRIVE_CREDENTIALS_PATH: str = (
+    (os.getenv("GOOGLE_DRIVE_CREDENTIALS_PATH") or "credentials.json").strip() or "credentials.json"
+)
+GOOGLE_DRIVE_TOKEN_PATH: str = (
+    (os.getenv("GOOGLE_DRIVE_TOKEN_PATH") or "token.json").strip() or "token.json"
+)
+GOOGLE_DRIVE_CARPETA: str = (
+    (os.getenv("GOOGLE_DRIVE_CARPETA") or "Jarvis/Investigaciones").strip() or "Jarvis/Investigaciones"
+)
+
+# Mitigación opcional de eco (half-duplex): pausa el envío del micrófono mientras Lucy habla por parlantes.
+PAUSAR_MIC_AL_HABLAR: bool = os.getenv("PAUSAR_MIC_AL_HABLAR", "false").strip().lower() in (
+    "1",
+    "true",
+    "si",
+    "sí",
+    "yes",
+)
 
 
 def clave_configurada() -> bool:

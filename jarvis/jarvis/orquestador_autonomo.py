@@ -30,14 +30,142 @@ except ImportError:
 log = logging.getLogger("jarvis")
 
 _ESTADO_TAREA_AUTONOMA: dict = {
-    "estado": "inactivo",  # "inactivo", "en_progreso", "completado", "error"
+    "estado": "inactivo",  # "inactivo", "en_ejecucion", "en_progreso", "completado", "error"
     "etapa_actual": "",
     "progreso": "",
     "resumen_final": "",
     "origen": "",
-    "modelo": "3.1 Pro",
+    "modelo": "Gemini",
     "ruta_proyecto": "",
+    "task_id": 0,
+    "iniciada_en": 0.0,
+    "anunciado": False,
 }
+_CONTADOR_TASK_ID: int = 0
+_LOCK_TASK_ID = threading.Lock()
+_TAREAS_ANUNCIADAS: set[int] = set()
+_notificador_resultado_callback = None
+
+
+def registrar_notificador_resultado(callback) -> None:
+    """Registra el callback asíncrono de vision.py para anunciar proactivamente cuando finaliza una tarea."""
+    global _notificador_resultado_callback
+    _notificador_resultado_callback = callback
+
+
+def nuevo_task_id() -> int:
+    """Genera un task_id incremental único y lo marca como activo."""
+    global _CONTADOR_TASK_ID
+    with _LOCK_TASK_ID:
+        _CONTADOR_TASK_ID += 1
+        _ESTADO_TAREA_AUTONOMA["task_id"] = _CONTADOR_TASK_ID
+        return _CONTADOR_TASK_ID
+
+
+def invalidar_tareas_pendientes() -> int:
+    """Invalida cualquier task_id previo (por ejemplo al cambiar de motor) para evitar sobrescrituras."""
+    with _LOCK_TASK_ID:
+        nuevo = _CONTADOR_TASK_ID + 1
+        globals()["_CONTADOR_TASK_ID"] = nuevo
+        _ESTADO_TAREA_AUTONOMA.update({
+            "estado": "inactivo",
+            "etapa_actual": "",
+            "progreso": "",
+            "resumen_final": "",
+            "origen": "",
+            "task_id": nuevo,
+            "anunciado": False,
+        })
+        return nuevo
+
+
+def registrar_tarea_en_ejecucion(motor: str, consulta: str) -> int:
+    """Marca de inmediato una herramienta lenta en segundo plano como 'en_ejecucion' con task_id único."""
+    tid = nuevo_task_id()
+    with _LOCK_TASK_ID:
+        _ESTADO_TAREA_AUTONOMA.update({
+            "estado": "en_ejecucion",
+            "etapa_actual": f"Procesando en {motor}",
+            "progreso": f"Todavía está procesando {motor}...",
+            "parcial": "",
+            "chars_capturados": 0,
+            "resumen_final": "",
+            "origen": consulta,
+            "modelo": motor,
+            "task_id": tid,
+            "iniciada_en": time.monotonic(),
+            "anunciado": False,
+        })
+    return tid
+
+
+def actualizar_progreso_en_vivo(chars_capturados: int, fragmento: str = "", motor: str = "Gemini") -> None:
+    """Actualiza el buffer de progreso incremental mientras el observador del DOM captura la respuesta."""
+    with _LOCK_TASK_ID:
+        if _ESTADO_TAREA_AUTONOMA.get("estado") not in ("en_ejecucion", "en_progreso"):
+            return
+        _ESTADO_TAREA_AUTONOMA["chars_capturados"] = int(chars_capturados)
+        _ESTADO_TAREA_AUTONOMA["parcial"] = seguridad.ocultar_secretos((fragmento or "")[-1200:])
+        _ESTADO_TAREA_AUTONOMA["progreso"] = (
+            f"Capturando respuesta en vivo de {motor} ({int(chars_capturados)} chars)..."
+        )
+
+
+def tarea_activa_reciente_mismo_motor(motor: str, ventana_seg: float = 8.0) -> bool:
+    """True si ya hay una tarea en_ejecucion para el mismo motor lanzada hace menos de ventana_seg."""
+    with _LOCK_TASK_ID:
+        if _ESTADO_TAREA_AUTONOMA.get("estado") != "en_ejecucion":
+            return False
+        if (_ESTADO_TAREA_AUTONOMA.get("modelo") or "").strip().lower() != (motor or "").strip().lower():
+            return False
+        iniciada = float(_ESTADO_TAREA_AUTONOMA.get("iniciada_en") or 0.0)
+        return iniciada > 0.0 and (time.monotonic() - iniciada) < ventana_seg
+
+
+def completar_tarea_si_vigente(task_id: int, motor: str, resultado: str, *, es_error: bool = False) -> bool:
+    """Guarda el resultado solo si task_id sigue siendo el activo y dispara el aviso proactivo una única vez."""
+    resumen_seguro = seguridad.ocultar_secretos(resultado)
+    debe_notificar = False
+    with _LOCK_TASK_ID:
+        if _ESTADO_TAREA_AUTONOMA.get("task_id") != task_id:
+            return False
+        consulta_orig = str(_ESTADO_TAREA_AUTONOMA.get("origen") or "")
+        ya_anunciado = (
+            task_id in _TAREAS_ANUNCIADAS
+            or bool(_ESTADO_TAREA_AUTONOMA.get("anunciado"))
+        )
+        _ESTADO_TAREA_AUTONOMA.update({
+            "estado": "error" if es_error else "completado",
+            "etapa_actual": "Error" if es_error else "Completado",
+            "progreso": f"Herramienta finalizada en {motor}.",
+            "resumen_final": resumen_seguro,
+            "modelo": motor,
+            "anunciado": True,
+        })
+        if not ya_anunciado and task_id > 0:
+            _TAREAS_ANUNCIADAS.add(task_id)
+            debe_notificar = True
+    if not es_error and resultado:
+        try:
+            from . import drive_memoria, memoria_chat
+            drive_memoria.registrar_ultima_investigacion(
+                consulta_orig,
+                resultado,
+                motor=motor,
+            )
+            memoria_chat.registrar_en_dossier(
+                consulta_orig or f"Tarea #{task_id}",
+                resultado,
+                motor=motor,
+            )
+        except Exception:
+            pass
+    if debe_notificar and callable(_notificador_resultado_callback):
+        try:
+            _notificador_resultado_callback(task_id, motor, resumen_seguro, es_error)
+        except Exception as e:
+            log.debug("No se pudo disparar notificador proactivo (%s: %s)", type(e).__name__, e)
+    return True
 
 _PATRON_ISSUE_GITHUB = re.compile(
     r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)",
@@ -510,9 +638,26 @@ def _ejecutar_ciclo_autonomo(
                 f"Auditando git diff en Gemini ({ruta_gemini.modelo} · {ruta_gemini.pensamiento})"
             )
             informe_final = gemini_web.consultar(prompt_auditor, ruta=ruta_gemini)
-        _ESTADO_TAREA_AUTONOMA["resumen_final"] = seguridad.ocultar_secretos(informe_final)
+        informe_seguro = seguridad.ocultar_secretos(informe_final)
+        _ESTADO_TAREA_AUTONOMA["resumen_final"] = informe_seguro
         _ESTADO_TAREA_AUTONOMA["etapa_actual"] = "Completado"
         _ESTADO_TAREA_AUTONOMA["estado"] = "completado"
+        try:
+            from . import drive_memoria, memoria_chat
+            etiqueta_aut = _ESTADO_TAREA_AUTONOMA.get("modelo") or "Gemini"
+            drive_memoria.registrar_ultima_investigacion(
+                origen_issue_o_pdf,
+                informe_seguro,
+                motor=etiqueta_aut,
+                modo_profundo=True,
+            )
+            memoria_chat.registrar_en_dossier(
+                origen_issue_o_pdf,
+                informe_seguro,
+                motor=etiqueta_aut,
+            )
+        except Exception:
+            pass
     except Exception as e:
         log.error("Error en orquestador autónomo: %s", e)
         _ESTADO_TAREA_AUTONOMA["estado"] = "error"
@@ -565,6 +710,7 @@ def consultar_estado_tarea() -> str:
     etapa = _ESTADO_TAREA_AUTONOMA.get("etapa_actual", "")
     progreso = _ESTADO_TAREA_AUTONOMA.get("progreso", "")
     resumen = _ESTADO_TAREA_AUTONOMA.get("resumen_final", "")
+    motor_real = _ESTADO_TAREA_AUTONOMA.get("modelo") or "Gemini"
 
     estado_enj = enjambre_web._ESTADO_ENJAMBRE.get("estado", "inactivo")
     resultado_enj = enjambre_web._ESTADO_ENJAMBRE.get("resultado", "")
@@ -573,9 +719,9 @@ def consultar_estado_tarea() -> str:
     if estado == "inactivo" and estado_enj != "inactivo":
         if estado_enj == "completado" and resultado_enj:
             return resultado_enj
-        if estado_enj == "en_progreso":
+        if estado_enj in ("en_progreso", "en_ejecucion"):
             return (
-                f"El Enjambre Multi-Cerebro sigue en progreso.\n"
+                f"Todavía está procesando Enjambre...\n"
                 f"Etapa actual: {etapa_enj}\n"
                 f"Consulta: {enjambre_web._ESTADO_ENJAMBRE.get('consulta', '')}"
             )
@@ -583,12 +729,17 @@ def consultar_estado_tarea() -> str:
 
     if estado == "inactivo":
         return "No hay ninguna tarea autónoma ni deliberación del enjambre en ejecución o completada en esta sesión."
-    if estado == "en_progreso":
-        return f"Tarea autónoma en progreso.\nEtapa actual: {etapa}\nDetalle: {progreso}"
+    if estado in ("en_progreso", "en_ejecucion"):
+        return (
+            f"Todavía está procesando {motor_real}...\n"
+            f"Tarea autónoma en progreso.\n"
+            f"Etapa actual: {etapa}\n"
+            f"Detalle: {progreso}"
+        )
     if estado == "error":
-        return f"La tarea autónoma terminó con error.\nEtapa: {etapa}\nDetalle: {resumen or progreso}"
+        return f"La tarea ({motor_real}) terminó con error.\nEtapa: {etapa}\nDetalle: {resumen or progreso}"
     return (
-        f"Tarea autónoma completada ({_ESTADO_TAREA_AUTONOMA.get('modelo', '3.1 Pro')}).\n\n"
+        f"Tarea autónoma completada ({motor_real}).\n\n"
         f"{resumen}"
     )
 

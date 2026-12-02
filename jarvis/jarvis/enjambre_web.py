@@ -1,28 +1,35 @@
-"""Enjambre Multi-Cerebro en Microsoft Edge (DeepSeek + ChatGPT + OpenRouter + Juez en Gemini Neo).
+"""Enjambre Multi-Cerebro de Jarvis (DeepSeek API + MiniMax M3.1 Flash / Kimi 3.1 Pro + OpenRouter + Juez Neo Medio).
 
-Reutiliza la conexión CDP en http://127.0.0.1:9222 para:
-1. Consultar a DeepSeek (chat.deepseek.com) enfocado en auditoría lógica, casos borde,
-   rendimiento SQL y detección de bugs ocultos.
-2. Consultar a ChatGPT (chatgpt.com) enfocado en arquitectura limpia, buenas prácticas
-   del framework y estructura de código mantenible.
-3. Enviar las respuestas a Gemini Neo (en nivel 'Medio' por defecto) como Juez Arquitecto
-   Principal para contrastar propuestas, descartar errores y entregar la solución final verificada.
+Ejecuta en paralelo:
+1. DeepSeek API (`deepseek-reasoner`, `modo_profundo=True`) enfocado en auditoría lógica,
+   casos borde, rendimiento SQL y detección de bugs ocultos.
+2. En el enjambre normal: MiniMax M3.1 Flash (`minimaxai/minimax-m3.1-flash` en NVIDIA NIM) para
+   evitar colas de 60-80s, usando Kimi 3.1 Pro (`moonshotai/kimi-k3.1-pro`) como respaldo si MiniMax
+   falla o cuando se pide enjambre en modo profundo (`modo_profundo=True` / `nivel_juez="Alto"`).
+3. OpenRouter API (`openrouter/free` o `OPENROUTER_MODEL`) en paralelo cuando `OPENROUTER_API_KEY`
+   está configurada. Si OpenRouter falla o devuelve `429`, usa `consultar_kimi` como respaldo automático.
+4. Gemini Neo (`modelo="Neo"`, `pensamiento="Medio"`) vía puente CDP en Microsoft Edge como
+   Juez único final, con recorte a 4500 chars por cerebro, prohibición explícita de búsqueda web,
+   logs de tiempos en consola y fallback duro a 45s hacia `consultar_deepseek(..., modo_profundo=False)`.
 """
 import logging
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import config, gemini_web, openrouter_api, seguridad
+from . import config, deepseek_api, gemini_web, nvidia_api, openrouter_api, seguridad
 
 log = logging.getLogger("jarvis")
 
-INTERVALO_POLLING_ENJAMBRE = 0.25
-INTERVALO_MULTIPLEXADO = 0.3
-SEGUNDOS_ESTABLE_ENJAMBRE = 0.6
-SEGUNDOS_MAX_ESPECIALISTA = 40.0
-TIMEOUT_COMPARTIDO_ESPECIALISTAS = 40.0
 TIMEOUT_ENJAMBRE_TOTAL = 180.0
+TIMEOUT_JUEZ_EDGE = 45.0
+TIMEOUT_KIMI_ENJAMBRE = 45.0
+TIMEOUT_MINIMAX_ENJAMBRE = 25.0
+MAX_CHARS_RESPUESTA_CEREBRO = 4500
+
+ENCABEZADO_SIN_BUSQUEDA_JUEZ = (
+    "NO busques en internet ni uses herramientas externas. "
+    "Tu única tarea es comparar y sintetizar las respuestas provistas abajo en un veredicto claro y directo."
+)
 
 _ESTADO_ENJAMBRE: dict = {
     "estado": "inactivo",  # "inactivo", "en_progreso", "completado", "error"
@@ -31,66 +38,12 @@ _ESTADO_ENJAMBRE: dict = {
     "resultado": "",
     "resultados": {},
 }
-_CACHE_ENTRADA_ESPECIALISTA: dict[str, str] = {}
 
 INSTRUCCION_RESUMEN_EXACTO = (
     "Usá tu máximo razonamiento interno, pero redactá como salida ÚNICAMENTE un resumen técnico "
     "exacto y denso (máximo 250 palabras, en puntos clave y código esencial, sin saludos ni relleno) "
     "con lo que se debe hacer."
 )
-
-URL_DEEPSEEK = "https://chat.deepseek.com"
-URL_CHATGPT = "https://chatgpt.com"
-
-SELECTORES_DEEPSEEK = {
-    "entrada": [
-        "textarea#chat-input",
-        'textarea[placeholder*="DeepSeek" i]',
-        "textarea",
-        'div[contenteditable="true"]',
-    ],
-    "razonamiento_patron": re.compile(r"DeepThink|Pensamiento\s+profundo|R1", re.IGNORECASE),
-    "razonamiento": [
-        'button:has-text("DeepThink")',
-        'button:has-text("Pensamiento profundo")',
-        '[role="button"]:has-text("DeepThink")',
-        '[role="button"]:has-text("Pensamiento profundo")',
-    ],
-    "respuesta": [
-        ".ds-markdown",
-        ".markdown-body",
-        '[class*="ds-markdown"]',
-    ],
-    "detener": '[aria-label*="Stop" i], [aria-label*="Detener" i], [role="button"][aria-label*="stop" i]',
-}
-
-SELECTORES_CHATGPT = {
-    "entrada": [
-        "#prompt-textarea",
-        'div[contenteditable="true"]#prompt-textarea',
-        "textarea",
-        'div[contenteditable="true"]',
-    ],
-    "razonamiento_patron": re.compile(r"\b(?:Reason|Pensar|Think|Razona(?:r)?)\b", re.IGNORECASE),
-    "razonamiento": [
-        'button[aria-label*="Reason" i]',
-        'button[aria-label*="Pensar" i]',
-        'button[aria-label*="Think" i]',
-        'button:has-text("Reason")',
-        'button:has-text("Pensar")',
-        'button:has-text("Think")',
-    ],
-    "respuesta": [
-        '[data-message-author-role="assistant"] .markdown',
-        '[data-message-author-role="assistant"]',
-        ".markdown",
-    ],
-    "detener": (
-        'button[data-testid="stop-button"], '
-        'button[aria-label*="Stop" i], '
-        'button[aria-label*="Detener" i]'
-    ),
-}
 
 
 def _normalizar_nivel_juez(nivel: str) -> str:
@@ -102,373 +55,78 @@ def _normalizar_nivel_juez(nivel: str) -> str:
     return gemini_web.PENSAMIENTO_MEDIO
 
 
-def _obtener_o_abrir_pestana(contexto_browser, dominio: str, url_destino: str):
-    """Reutiliza una pestaña existente que coincida con el dominio o abre una nueva en el contexto."""
-    existentes = [p for p in getattr(contexto_browser, "pages", []) if dominio in (getattr(p, "url", "") or "")]
-    pagina = existentes[0] if existentes else contexto_browser.new_page()
-    url_actual = getattr(pagina, "url", "") or ""
-    if dominio not in url_actual:
-        pagina.goto(url_destino, wait_until="domcontentloaded")
-    return pagina
+def _recortar_respuesta_cerebro(texto: str, limite: int = MAX_CHARS_RESPUESTA_CEREBRO) -> str:
+    limpio = (texto or "").strip()
+    if len(limpio) <= limite:
+        return limpio
+    return limpio[:limite].rstrip() + "\n[... recortado a 4500 caracteres ...]"
 
 
-def _sesion_invalida(pagina) -> bool:
-    url = (getattr(pagina, "url", "") or "").lower()
-    return any(p in url for p in ("login", "signin", "sign_in", "auth", "accounts.google.com"))
-
-
-def _primero_visible(
-    pagina,
-    selectores: list[str],
-    timeout_ms: int = 5000,
-    clave_cache: str | None = None,
-):
-    if clave_cache:
-        cache = _CACHE_ENTRADA_ESPECIALISTA.get(clave_cache)
-        if cache:
-            try:
-                loc = pagina.locator(cache)
-                if loc.count() and loc.last.is_visible():
-                    return loc.last
-            except Exception:
-                pass
-            _CACHE_ENTRADA_ESPECIALISTA.pop(clave_cache, None)
-
-    limite = time.monotonic() + timeout_ms / 1000.0
-    while time.monotonic() < limite:
-        for selector in selectores:
-            try:
-                loc = pagina.locator(selector)
-                if loc.count() and loc.last.is_visible():
-                    if clave_cache:
-                        _CACHE_ENTRADA_ESPECIALISTA[clave_cache] = selector
-                    return loc.last
-            except Exception:
-                continue
-        time.sleep(INTERVALO_POLLING_ENJAMBRE)
-    return None
-
-
-def _boton_razonamiento_activo(boton) -> bool:
-    """True si el botón de razonamiento (DeepThink / Reason / Pensar) ya está activado en el DOM."""
-    try:
-        if hasattr(boton, "get_attribute"):
-            for attr in ("aria-pressed", "aria-checked", "data-is-selected"):
-                val = (boton.get_attribute(attr) or "").strip().lower()
-                if val == "true":
-                    return True
-            estado = (boton.get_attribute("data-state") or "").strip().lower()
-            if estado in ("on", "active", "checked", "open"):
-                return True
-            clases = (boton.get_attribute("class") or "").strip().lower()
-            if any(token in clases for token in ("active", "selected", "checked", "pressed")):
-                return True
-    except Exception:
-        pass
-    return False
-
-
-def _boton_deshabilitado(boton) -> bool:
-    """True si el botón está deshabilitado (por ejemplo, por límite de cuota gratuita)."""
-    try:
-        if hasattr(boton, "get_attribute"):
-            if (boton.get_attribute("aria-disabled") or "").strip().lower() == "true":
-                return True
-            if boton.get_attribute("disabled") is not None:
-                return True
-        if hasattr(boton, "is_disabled") and callable(boton.is_disabled) and boton.is_disabled():
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def _activar_razonamiento_si_disponible(pagina, patron_nombre, selectores_css: list[str]) -> bool:
-    """Busca el botón de razonamiento y lo activa si está visible, habilitado y aún no activo."""
-    candidato = None
-    try:
-        if hasattr(pagina, "get_by_role"):
-            por_rol = pagina.get_by_role("button", name=patron_nombre)
-            if por_rol.count() and por_rol.last.is_visible():
-                candidato = por_rol.last
-    except Exception:
-        candidato = None
-
-    if candidato is None:
-        for selector in selectores_css:
-            try:
-                loc = pagina.locator(selector)
-                if loc.count() and loc.last.is_visible():
-                    candidato = loc.last
-                    break
-            except Exception:
-                continue
-
-    if candidato is None:
-        return False
-    if _boton_deshabilitado(candidato) or _boton_razonamiento_activo(candidato):
-        return False
-    try:
-        try:
-            candidato.click(timeout=2000)
-        except TypeError:
-            candidato.click()
-        return True
-    except Exception:
-        return False
-
-
-def _leer_texto_parcial_dom(pagina, selectores_respuesta: list[str]) -> str:
-    """Lee cualquier texto parcial que el especialista ya haya volcado en el DOM ante un timeout."""
-    if pagina is None:
+def _consultar_deepseek_enjambre(problema: str) -> str:
+    """Consulta a DeepSeek API en modo profundo (deepseek-reasoner) sin contaminar el historial."""
+    if not deepseek_api.deepseek_configurado():
+        log.warning("DEEPSEEK_API_KEY no configurada; se omite DeepSeek API en el enjambre.")
         return ""
-    for selector in selectores_respuesta:
-        try:
-            loc = pagina.locator(selector)
-            if loc.count():
-                texto = (loc.last.inner_text() or "").strip()
-                if texto:
-                    return texto
-        except Exception:
-            continue
-    return ""
-
-
-def _esperar_respuesta_especialista(
-    pagina,
-    selectores_respuesta: list[str],
-    selector_detener: str,
-    cantidad_previa: int,
-    timeout: float = SEGUNDOS_MAX_ESPECIALISTA,
-) -> str:
-    """Espera con polling de 0.25s (máx 45s) y si supera el timeout devuelve el texto parcial del DOM."""
-    if pagina is None:
+    resp = deepseek_api.consultar_deepseek(
+        problema,
+        modo_profundo=True,
+        usar_historial=False,
+        system_prompt=deepseek_api.SYSTEM_PROMPT_ENJAMBRE_DEEPSEEK,
+    )
+    if deepseek_api.es_error_deepseek(resp):
+        log.warning("DeepSeek API omitido en el enjambre: %s", resp)
         return ""
-    selector_principal = selectores_respuesta[0]
-    limite = time.monotonic() + timeout
-    try:
-        while time.monotonic() < limite and pagina.locator(selector_principal).count() <= cantidad_previa:
-            time.sleep(INTERVALO_POLLING_ENJAMBRE)
-
-        ultimo = ""
-        estable_desde = time.monotonic()
-        while time.monotonic() < limite:
-            try:
-                generando = pagina.locator(selector_detener).count() > 0
-            except Exception:
-                generando = False
-            loc = pagina.locator(selector_principal)
-            texto = loc.last.inner_text() if loc.count() else ""
-            if texto != ultimo:
-                ultimo = texto
-                estable_desde = time.monotonic()
-            elif texto and not generando and (time.monotonic() - estable_desde) >= SEGUNDOS_ESTABLE_ENJAMBRE:
-                return texto.strip()
-            time.sleep(INTERVALO_POLLING_ENJAMBRE)
-        if ultimo.strip():
-            return ultimo.strip()
-    except Exception as e:
-        log.warning("Interrupción esperando respuesta del especialista (%s: %s); leyendo parcial.", type(e).__name__, e)
-    return _leer_texto_parcial_dom(pagina, selectores_respuesta)
+    return resp.strip()
 
 
-def _preparar_y_enviar_deepseek(contexto_browser, problema: str) -> tuple[object | None, int]:
-    """Abre/prepara la pestaña de DeepSeek, activa DeepThink y dispara el prompt sin esperar respuesta."""
-    try:
-        pagina = _obtener_o_abrir_pestana(contexto_browser, "deepseek.com", URL_DEEPSEEK)
-        if _sesion_invalida(pagina):
-            log.warning("DeepSeek no tiene sesión iniciada en Edge; se omite su opinión.")
-            return None, 0
-        entrada = _primero_visible(
-            pagina, SELECTORES_DEEPSEEK["entrada"], timeout_ms=5000, clave_cache="deepseek"
-        )
-        if entrada is None:
-            log.warning("No se encontró el cuadro de texto de DeepSeek.")
-            return None, 0
-        prompt = (
-            "Actuá como Especialista en Auditoría Lógica, Rendimiento SQL y Casos Borde. "
-            "Analizá el siguiente problema, detectá bugs ocultos, cuellos de botella o fallos de concurrencia "
-            "y proponé la solución técnica exacta.\n"
-            f"{INSTRUCCION_RESUMEN_EXACTO}\n\n"
-            f"{problema}"
-        )
-        selector_resp = SELECTORES_DEEPSEEK["respuesta"][0]
-        previas = pagina.locator(selector_resp).count()
-        _activar_razonamiento_si_disponible(
-            pagina,
-            SELECTORES_DEEPSEEK["razonamiento_patron"],
-            SELECTORES_DEEPSEEK["razonamiento"],
-        )
-        entrada.click()
-        entrada.fill(prompt)
-        pagina.keyboard.press("Enter")
-        return pagina, previas
-    except Exception as e:
-        log.warning("Fallo al enviar prompt a DeepSeek (%s: %s)", type(e).__name__, e)
-        return None, 0
-
-
-def _recolectar_respuesta_deepseek(
-    pagina, previas: int, timeout: float = SEGUNDOS_MAX_ESPECIALISTA
-) -> str:
-    if pagina is None:
+def _consultar_minimax_enjambre(problema: str, timeout: float = TIMEOUT_MINIMAX_ENJAMBRE) -> str:
+    """Consulta a MiniMax M3.1 Flash en NVIDIA NIM (ágil, 25s) sin contaminar el historial de sesión."""
+    if not nvidia_api.minimax_configurado():
         return ""
-    try:
-        return _esperar_respuesta_especialista(
-            pagina,
-            SELECTORES_DEEPSEEK["respuesta"],
-            SELECTORES_DEEPSEEK["detener"],
-            previas,
-            timeout=timeout,
-        )
-    except Exception as e:
-        log.warning("Fallo al recolectar DeepSeek (%s: %s)", type(e).__name__, e)
-        return _leer_texto_parcial_dom(pagina, SELECTORES_DEEPSEEK["respuesta"])
-
-
-def _preparar_y_enviar_chatgpt(contexto_browser, problema: str) -> tuple[object | None, int]:
-    """Abre/prepara la pestaña de ChatGPT, activa Reason/Pensar y dispara el prompt sin esperar respuesta."""
-    try:
-        pagina = _obtener_o_abrir_pestana(contexto_browser, "chatgpt.com", URL_CHATGPT)
-        if _sesion_invalida(pagina):
-            log.warning("ChatGPT no tiene sesión iniciada en Edge; se omite su opinión.")
-            return None, 0
-        entrada = _primero_visible(
-            pagina, SELECTORES_CHATGPT["entrada"], timeout_ms=5000, clave_cache="chatgpt"
-        )
-        if entrada is None:
-            log.warning("No se encontró el cuadro de texto de ChatGPT.")
-            return None, 0
-        prompt = (
-            "Actuá como Arquitecto de Software Especialista en Clean Architecture y Buenas Prácticas del Framework. "
-            "Analizá el siguiente problema y proponé una estructura de código limpia, desacoplada y mantenible.\n"
-            f"{INSTRUCCION_RESUMEN_EXACTO}\n\n"
-            f"{problema}"
-        )
-        selector_resp = SELECTORES_CHATGPT["respuesta"][0]
-        previas = pagina.locator(selector_resp).count()
-        _activar_razonamiento_si_disponible(
-            pagina,
-            SELECTORES_CHATGPT["razonamiento_patron"],
-            SELECTORES_CHATGPT["razonamiento"],
-        )
-        entrada.click()
-        entrada.fill(prompt)
-        pagina.keyboard.press("Enter")
-        return pagina, previas
-    except Exception as e:
-        log.warning("Fallo al enviar prompt a ChatGPT (%s: %s)", type(e).__name__, e)
-        return None, 0
-
-
-def _recolectar_respuesta_chatgpt(
-    pagina, previas: int, timeout: float = SEGUNDOS_MAX_ESPECIALISTA
-) -> str:
-    if pagina is None:
+    resp = nvidia_api.consultar_minimax(
+        problema,
+        sistema=nvidia_api.SYSTEM_PROMPT_ENJAMBRE_MINIMAX,
+        modo_profundo=True,
+        timeout=timeout,
+        usar_historial=False,
+    )
+    if nvidia_api.es_error_minimax(resp):
+        log.warning("MiniMax (NVIDIA NIM) omitido en el enjambre: %s", resp)
         return ""
-    try:
-        return _esperar_respuesta_especialista(
-            pagina,
-            SELECTORES_CHATGPT["respuesta"],
-            SELECTORES_CHATGPT["detener"],
-            previas,
-            timeout=timeout,
-        )
-    except Exception as e:
-        log.warning("Fallo al recolectar ChatGPT (%s: %s)", type(e).__name__, e)
-        return _leer_texto_parcial_dom(pagina, SELECTORES_CHATGPT["respuesta"])
+    return resp.strip()
 
 
-def _consultar_deepseek(
-    contexto_browser, problema: str, timeout: float = SEGUNDOS_MAX_ESPECIALISTA
-) -> str:
-    """Consulta a DeepSeek en chat.deepseek.com pidiendo auditoría lógica, casos borde, SQL y bugs ocultos."""
-    pagina, previas = _preparar_y_enviar_deepseek(contexto_browser, problema)
-    return _recolectar_respuesta_deepseek(pagina, previas, timeout=timeout)
+def _consultar_kimi_enjambre(problema: str, timeout: float = TIMEOUT_KIMI_ENJAMBRE) -> str:
+    """Consulta a Kimi K3.1 Pro en NVIDIA NIM (timeout 45s) sin contaminar el historial de sesión."""
+    if not nvidia_api.kimi_configurado():
+        return ""
+    resp = nvidia_api.consultar_kimi(
+        problema,
+        sistema=nvidia_api.SYSTEM_PROMPT_ENJAMBRE_KIMI,
+        razonamiento="high",
+        timeout=timeout,
+        usar_historial=False,
+    )
+    if nvidia_api.es_error_kimi(resp):
+        log.warning("Kimi (NVIDIA NIM) omitido en el enjambre: %s", resp)
+        return ""
+    return resp.strip()
 
 
-def _consultar_chatgpt(
-    contexto_browser, problema: str, timeout: float = SEGUNDOS_MAX_ESPECIALISTA
-) -> str:
-    """Consulta a ChatGPT en chatgpt.com pidiendo arquitectura limpia, buenas prácticas y mantenibilidad."""
-    pagina, previas = _preparar_y_enviar_chatgpt(contexto_browser, problema)
-    return _recolectar_respuesta_chatgpt(pagina, previas, timeout=timeout)
-
-
-def _recolectar_especialistas_multiplexado(
-    page_ds,
-    page_cg,
-    previas_ds: int = 0,
-    previas_cg: int = 0,
-    timeout_compartido: float = TIMEOUT_COMPARTIDO_ESPECIALISTAS,
-) -> tuple[str, str]:
-    """Revisa DeepSeek y ChatGPT en un único bucle multiplexado de reloj compartido (40s máx)."""
-    inicio = time.monotonic()
-    sel_ds = SELECTORES_DEEPSEEK["respuesta"][0]
-    sel_cg = SELECTORES_CHATGPT["respuesta"][0]
-    det_ds = SELECTORES_DEEPSEEK["detener"]
-    det_cg = SELECTORES_CHATGPT["detener"]
-
-    listo_ds = page_ds is None
-    listo_cg = page_cg is None
-    ultimo_ds, ultimo_cg = "", ""
-    estable_ds = inicio
-    estable_cg = inicio
-
-    while (time.monotonic() - inicio) < timeout_compartido:
-        ahora = time.monotonic()
-
-        if not listo_ds and page_ds is not None:
-            try:
-                loc_ds = page_ds.locator(sel_ds)
-                if loc_ds.count() > previas_ds:
-                    txt_ds = loc_ds.last.inner_text() or ""
-                    try:
-                        gen_ds = page_ds.locator(det_ds).count() > 0
-                    except Exception:
-                        gen_ds = False
-                    if txt_ds != ultimo_ds:
-                        ultimo_ds, estable_ds = txt_ds, ahora
-                    elif txt_ds.strip() and not gen_ds and (ahora - estable_ds) >= SEGUNDOS_ESTABLE_ENJAMBRE:
-                        ultimo_ds = txt_ds.strip()
-                        listo_ds = True
-            except Exception as e:
-                log.warning("Error leyendo DeepSeek en bucle multiplexado (%s: %s)", type(e).__name__, e)
-                listo_ds = True
-
-        if not listo_cg and page_cg is not None:
-            try:
-                loc_cg = page_cg.locator(sel_cg)
-                if loc_cg.count() > previas_cg:
-                    txt_cg = loc_cg.last.inner_text() or ""
-                    try:
-                        gen_cg = page_cg.locator(det_cg).count() > 0
-                    except Exception:
-                        gen_cg = False
-                    if txt_cg != ultimo_cg:
-                        ultimo_cg, estable_cg = txt_cg, ahora
-                    elif txt_cg.strip() and not gen_cg and (ahora - estable_cg) >= SEGUNDOS_ESTABLE_ENJAMBRE:
-                        ultimo_cg = txt_cg.strip()
-                        listo_cg = True
-            except Exception as e:
-                log.warning("Error leyendo ChatGPT en bucle multiplexado (%s: %s)", type(e).__name__, e)
-                listo_cg = True
-
-        if listo_ds and listo_cg:
-            break
-        time.sleep(INTERVALO_MULTIPLEXADO)
-
-    final_ds = ultimo_ds.strip() or _leer_texto_parcial_dom(page_ds, SELECTORES_DEEPSEEK["respuesta"])
-    final_cg = ultimo_cg.strip() or _leer_texto_parcial_dom(page_cg, SELECTORES_CHATGPT["respuesta"])
-    return final_ds, final_cg
-
-
-_consultar_deepseek_original = _consultar_deepseek
-_consultar_chatgpt_original = _consultar_chatgpt
+def _sintetizar_fallback_deepseek(prompt_sintesis: str) -> str:
+    """Fallback duro del Juez cuando Edge supera 45s o falla el DOM: sintetiza con deepseek-chat."""
+    resp = deepseek_api.consultar_deepseek(
+        prompt_sintesis,
+        modo_profundo=False,
+        usar_historial=False,
+    )
+    if deepseek_api.es_error_deepseek(resp):
+        return ""
+    return resp.strip()
 
 
 class ClienteEnjambreWeb:
-    """Coordina a los especialistas (DeepSeek, ChatGPT y OpenRouter) y al Juez Supremo en Gemini Neo."""
+    """Coordina en paralelo a DeepSeek API + MiniMax/Kimi (NVIDIA NIM) + OpenRouter y al Juez Neo (Medio)."""
 
     def __init__(self, cliente_gemini: gemini_web.ClienteGeminiWeb | None = None):
         self._cliente_gemini = cliente_gemini
@@ -481,46 +139,29 @@ class ClienteEnjambreWeb:
             gemini_web._cliente = gemini_web.ClienteGeminiWeb()
         return gemini_web._cliente
 
-    def _contexto_browser(self):
-        cliente = self._obtener_cliente_gemini()
-        cliente._conectar()
-        nav = cliente._navegador
-        if nav is None:
-            return None
-        return nav.contexts[0] if getattr(nav, "contexts", None) else nav.new_context()
-
-    def precalentar_especialistas(self) -> dict[str, bool]:
-        """Abre/reutiliza pestañas de DeepSeek y ChatGPT y deja activado el razonamiento máximo."""
-        resultados = {"deepseek": False, "chatgpt": False}
+    def _invocar_juez_edge(
+        self,
+        cliente_gemini,
+        prompt_sintesis: str,
+        modelo_final: str,
+        nivel_normalizado: str,
+        timeout_juez: float,
+    ) -> str:
         try:
-            ctx = self._contexto_browser()
-        except Exception as e:
-            log.warning("No se pudo conectar para precalentar especialistas (%s: %s)", type(e).__name__, e)
-            return resultados
-        if ctx is None:
-            return resultados
-
-        especialistas = (
-            ("deepseek", "deepseek.com", URL_DEEPSEEK, SELECTORES_DEEPSEEK),
-            ("chatgpt", "chatgpt.com", URL_CHATGPT, SELECTORES_CHATGPT),
-        )
-        for nombre, dominio, url, selectores in especialistas:
-            try:
-                pagina = _obtener_o_abrir_pestana(ctx, dominio, url)
-                if _sesion_invalida(pagina):
-                    continue
-                entrada = _primero_visible(
-                    pagina, selectores["entrada"], timeout_ms=3000, clave_cache=nombre
-                )
-                if entrada is None:
-                    continue
-                _activar_razonamiento_si_disponible(
-                    pagina, selectores["razonamiento_patron"], selectores["razonamiento"]
-                )
-                resultados[nombre] = True
-            except Exception as e:
-                log.warning("Precalentamiento de %s omitido (%s: %s)", nombre, type(e).__name__, e)
-        return resultados
+            return cliente_gemini.preguntar(
+                prompt_sintesis,
+                modelo=modelo_final,
+                pensamiento=nivel_normalizado,
+                chat_nuevo=False,
+                timeout=timeout_juez,
+            )
+        except TypeError:
+            return cliente_gemini.preguntar(
+                prompt_sintesis,
+                modelo=modelo_final,
+                pensamiento=nivel_normalizado,
+                chat_nuevo=False,
+            )
 
     def consultar_enjambre(
         self,
@@ -528,6 +169,9 @@ class ClienteEnjambreWeb:
         contexto_pantalla: str = "",
         modelo_juez: str = gemini_web.MODELO_NEO,
         nivel_juez: str = gemini_web.PENSAMIENTO_MEDIO,
+        timeout_juez: float = TIMEOUT_JUEZ_EDGE,
+        timeout_kimi: float = TIMEOUT_KIMI_ENJAMBRE,
+        modo_profundo: bool = False,
     ) -> str:
         contexto_limpio = (contexto_pantalla or "").strip()
         consulta_limpia = (consulta or "").strip()
@@ -537,129 +181,223 @@ class ClienteEnjambreWeb:
             else consulta_limpia
         )
 
-        # Lanza OpenRouter en un hilo en paralelo mientras corren DeepSeek y ChatGPT en Edge
+        nivel_normalizado = _normalizar_nivel_juez(nivel_juez)
+        usar_kimi_directo = bool(modo_profundo) or nivel_normalizado == gemini_web.PENSAMIENTO_ALTO
+
+        # 1) Ejecuta DeepSeek API + MiniMax (o Kimi en modo profundo) + OpenRouter en paralelo (sin ChatGPT)
+        _ESTADO_ENJAMBRE["etapa"] = (
+            "Deliberando en paralelo con DeepSeek API, Kimi 3.1 Pro y OpenRouter"
+            if usar_kimi_directo
+            else "Deliberando en paralelo con DeepSeek API, MiniMax M3.1 Flash y OpenRouter"
+        )
+        t_ds_dur = 0.0
+        t_nim_dur = 0.0
+        t_or_dur = 0.0
+
+        def _run_ds() -> tuple[str, float]:
+            t0 = time.monotonic()
+            res = _consultar_deepseek_enjambre(problema)
+            return res, time.monotonic() - t0
+
+        def _run_minimax() -> tuple[str, float]:
+            t0 = time.monotonic()
+            res = _consultar_minimax_enjambre(problema, timeout=TIMEOUT_MINIMAX_ENJAMBRE)
+            return res, time.monotonic() - t0
+
+        def _run_kimi() -> tuple[str, float]:
+            t0 = time.monotonic()
+            res = _consultar_kimi_enjambre(problema, timeout=timeout_kimi)
+            return res, time.monotonic() - t0
+
+        def _run_or() -> tuple[str, float]:
+            t0 = time.monotonic()
+            res = openrouter_api.consultar_openrouter(problema)
+            return res, time.monotonic() - t0
+
+        futuro_deepseek = None
+        futuro_nim = None
         futuro_openrouter = None
-        pool_openrouter = None
-        if openrouter_api.openrouter_configurado():
-            try:
-                pool_openrouter = ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix="jarvis-openrouter"
-                )
-                futuro_openrouter = pool_openrouter.submit(
-                    openrouter_api.consultar_openrouter, problema
-                )
-            except Exception as e:
-                log.warning(
-                    "No se pudo lanzar el hilo de OpenRouter (%s: %s)", type(e).__name__, e
-                )
+        nim_lanzado = False
+        openrouter_fallo = False
 
-        opinion_deepseek = ""
-        opinion_chatgpt = ""
+        pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="jarvis-enjambre-api")
         try:
-            ctx = self._contexto_browser()
-            if ctx is not None:
-                if (
-                    _consultar_deepseek is not _consultar_deepseek_original
-                    or _consultar_chatgpt is not _consultar_chatgpt_original
-                ):
-                    opinion_deepseek = _consultar_deepseek(ctx, problema)
-                    opinion_chatgpt = _consultar_chatgpt(ctx, problema)
-                else:
-                    # 1) Dispara el prompt en ambas pestañas de forma consecutiva inmediata
-                    # para que DeepSeek y ChatGPT razonen al mismo tiempo en paralelo.
-                    _ESTADO_ENJAMBRE["etapa"] = "Enviando prompts en paralelo a DeepSeek y ChatGPT"
-                    pagina_ds, previas_ds = _preparar_y_enviar_deepseek(ctx, problema)
-                    pagina_gpt, previas_gpt = _preparar_y_enviar_chatgpt(ctx, problema)
-                    # 2) Recolecta ambas respuestas bajo UN SOLO reloj compartido de 40s.
-                    _ESTADO_ENJAMBRE["etapa"] = "Esperando deliberación paralela de DeepSeek y ChatGPT (máx 40s)"
-                    opinion_deepseek, opinion_chatgpt = _recolectar_especialistas_multiplexado(
-                        pagina_ds,
-                        pagina_gpt,
-                        previas_ds=previas_ds,
-                        previas_cg=previas_gpt,
-                        timeout_compartido=TIMEOUT_COMPARTIDO_ESPECIALISTAS,
+            futuro_deepseek = pool.submit(_run_ds)
+            if nvidia_api.minimax_configurado():
+                nim_lanzado = True
+                futuro_nim = pool.submit(_run_kimi if usar_kimi_directo else _run_minimax)
+            if openrouter_api.openrouter_configurado():
+                futuro_openrouter = pool.submit(_run_or)
+
+            opinion_deepseek = ""
+            if futuro_deepseek is not None:
+                try:
+                    opinion_deepseek, t_ds_dur = futuro_deepseek.result(
+                        timeout=deepseek_api.TIMEOUT_DEEPSEEK + 2.0
                     )
-        except Exception as e:
-            log.warning(
-                "No se pudo completar la fase de especialistas del enjambre (%s: %s)",
-                type(e).__name__,
-                e,
+                    opinion_deepseek = (opinion_deepseek or "").strip()
+                except Exception as e:
+                    log.warning("DeepSeek API no completó a tiempo (%s: %s)", type(e).__name__, e)
+
+            opinion_minimax = ""
+            opinion_kimi = ""
+            if futuro_nim is not None:
+                limite_nim = timeout_kimi if usar_kimi_directo else TIMEOUT_MINIMAX_ENJAMBRE
+                try:
+                    resp_nim, t_nim_dur = futuro_nim.result(timeout=limite_nim)
+                    resp_nim = (resp_nim or "").strip()
+                    if usar_kimi_directo:
+                        opinion_kimi = resp_nim
+                    else:
+                        opinion_minimax = resp_nim
+                except Exception as e:
+                    t_nim_dur = limite_nim
+                    log.warning(
+                        "Cerebro NVIDIA NIM superó %.1fs o falló (%s: %s); continuando sin frenar al Juez.",
+                        limite_nim,
+                        type(e).__name__,
+                        e,
+                    )
+
+            opinion_openrouter = ""
+            if futuro_openrouter is not None:
+                try:
+                    resp_or, t_or_dur = futuro_openrouter.result(
+                        timeout=openrouter_api.TIMEOUT_OPENROUTER + 2.0
+                    )
+                    if openrouter_api.es_error_openrouter(resp_or):
+                        openrouter_fallo = True
+                    else:
+                        opinion_openrouter = (resp_or or "").strip()
+                except Exception as e:
+                    openrouter_fallo = True
+                    log.warning("OpenRouter no completó a tiempo (%s: %s)", type(e).__name__, e)
+        finally:
+            pool.shutdown(wait=False)
+
+        # Respaldo automático con Kimi si MiniMax falló (estando NVIDIA configurada) o si OpenRouter devolvió 429
+        if (nim_lanzado and not usar_kimi_directo and not opinion_minimax) or (
+            openrouter_fallo and not opinion_kimi and not opinion_minimax
+        ):
+            t0_fb = time.monotonic()
+            resp_kimi_fb = nvidia_api.consultar_kimi(
+                problema,
+                sistema=nvidia_api.SYSTEM_PROMPT_ENJAMBRE_KIMI,
+                razonamiento="low",
+                timeout=timeout_kimi,
+                usar_historial=False,
             )
+            t_nim_dur = time.monotonic() - t0_fb
+            if not nvidia_api.es_error_kimi(resp_kimi_fb):
+                opinion_kimi = resp_kimi_fb.strip()
 
-        opinion_openrouter = ""
-        if futuro_openrouter is not None:
-            try:
-                resp_or = futuro_openrouter.result(timeout=openrouter_api.TIMEOUT_OPENROUTER + 2.0)
-                if not openrouter_api.es_error_openrouter(resp_or):
-                    opinion_openrouter = (resp_or or "").strip()
-            except Exception as e:
-                log.warning("OpenRouter no completó a tiempo (%s: %s)", type(e).__name__, e)
-            finally:
-                if pool_openrouter is not None:
-                    pool_openrouter.shutdown(wait=False)
+        etiqueta_nim = "Kimi 3.1 Pro" if (usar_kimi_directo or opinion_kimi) else "MiniMax M3.1"
+        print(
+            f"[ENJAMBRE] DeepSeek API: {t_ds_dur:.2f}s | "
+            f"{etiqueta_nim}: {t_nim_dur:.2f}s | OpenRouter: {t_or_dur:.2f}s"
+        )
 
-        resultados_enjambre: dict[str, str] = {
-            "deepseek": opinion_deepseek,
-            "chatgpt": opinion_chatgpt,
-        }
+        resultados_enjambre: dict[str, str] = {}
+        if opinion_deepseek:
+            resultados_enjambre["deepseek"] = opinion_deepseek
+        if opinion_minimax:
+            resultados_enjambre["minimax"] = opinion_minimax
+        if opinion_kimi:
+            resultados_enjambre["kimi"] = opinion_kimi
         if opinion_openrouter:
             resultados_enjambre["openrouter"] = opinion_openrouter
         self.ultimos_resultados = resultados_enjambre
         _ESTADO_ENJAMBRE["resultados"] = dict(resultados_enjambre)
 
-        bloque_ds = opinion_deepseek or "(DeepSeek no disponible o sin sesión activa en Edge)"
-        bloque_gpt = opinion_chatgpt or "(ChatGPT no disponible o sin sesión activa en Edge)"
-        bloque_or = (
-            f"=== RESUMEN EXACTO 3 (OpenRouter - {openrouter_api.obtener_modelo()}) ===\n"
-            f"{opinion_openrouter}\n\n"
-            if opinion_openrouter
-            else ""
+        # Recorte estricto a 4500 chars por cerebro antes de construir el prompt del Juez
+        bloque_ds = (
+            _recortar_respuesta_cerebro(opinion_deepseek)
+            if opinion_deepseek
+            else "(DeepSeek API no disponible o sin DEEPSEEK_API_KEY)"
         )
+        bloques_extra = ""
+        indice = 2
+        if opinion_minimax:
+            bloques_extra += (
+                f"=== RESUMEN EXACTO {indice} (MiniMax M3.1 Flash - {nvidia_api.obtener_modelo_minimax()}) ===\n"
+                f"{_recortar_respuesta_cerebro(opinion_minimax)}\n\n"
+            )
+            indice += 1
+        if opinion_kimi:
+            bloques_extra += (
+                f"=== RESUMEN EXACTO {indice} (Kimi 3.1 Pro - {nvidia_api.obtener_modelo()}) ===\n"
+                f"{_recortar_respuesta_cerebro(opinion_kimi)}\n\n"
+            )
+            indice += 1
+        if opinion_openrouter:
+            bloques_extra += (
+                f"=== RESUMEN EXACTO {indice} (OpenRouter - {openrouter_api.obtener_modelo()}) ===\n"
+                f"{_recortar_respuesta_cerebro(opinion_openrouter)}\n\n"
+            )
 
         prompt_sintesis = (
-            "Actuá como JUEZ ARQUITECTO PRINCIPAL. Los modelos especialistas del enjambre (con máximo razonamiento activo) "
+            f"{ENCABEZADO_SIN_BUSQUEDA_JUEZ}\n\n"
+            "Actuá como JUEZ ARQUITECTO PRINCIPAL. Los especialistas del enjambre (DeepSeek API, MiniMax/Kimi y OpenRouter) "
             "redactaron sus resúmenes técnicos exactos sobre el mismo problema.\n"
-            "Analizá todos los resúmenes, cruzá sus puntos fuertes, descartá cualquier contradicción o error "
+            "Analizá sus propuestas, cruzá sus puntos fuertes, descartá cualquier contradicción o error "
             "y entregá la RESPUESTA FINAL DEFINITIVA Y VERIFICADA.\n\n"
             f"=== PROBLEMA ORIGINAL ===\n{problema}\n\n"
-            f"=== RESUMEN EXACTO 1 (DeepSeek - Lógica, Casos Borde y SQL) ===\n{bloque_ds}\n\n"
-            f"=== RESUMEN EXACTO 2 (ChatGPT - Arquitectura Limpia y Framework) ===\n{bloque_gpt}\n\n"
-            f"{bloque_or}"
+            f"=== RESUMEN EXACTO 1 (DeepSeek API - Auditoría Lógica, Casos Borde y SQL) ===\n{bloque_ds}\n\n"
+            f"{bloques_extra}"
             "Entregá el veredicto técnico directo, el código o comandos exactos corregidos y los pasos numerados (1, 2, 3)."
         )
 
-        nivel_normalizado = _normalizar_nivel_juez(nivel_juez)
         modelo_final = gemini_web.normalizar_nombre_modelo(modelo_juez or gemini_web.MODELO_NEO)
         _ESTADO_ENJAMBRE["etapa"] = f"Sintetizando veredicto con Juez {modelo_final} ({nivel_normalizado})"
         cliente_gemini = self._obtener_cliente_gemini()
+
+        t_juez_inicio = time.monotonic()
+        pool_juez = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-enjambre-juez")
         try:
-            veredicto = cliente_gemini.preguntar(
+            futuro_juez = pool_juez.submit(
+                self._invocar_juez_edge,
+                cliente_gemini,
                 prompt_sintesis,
-                modelo=modelo_final,
-                pensamiento=nivel_normalizado,
-                chat_nuevo=False,
+                modelo_final,
+                nivel_normalizado,
+                timeout_juez,
             )
+            veredicto = futuro_juez.result(timeout=timeout_juez)
+            t_juez_dur = time.monotonic() - t_juez_inicio
+            print(f"[ENJAMBRE] Juez {modelo_final} ({nivel_normalizado}): {t_juez_dur:.2f}s")
             return seguridad.ocultar_secretos(
                 f"[Enjambre Multi-Cerebro · Juez {modelo_final} ({nivel_normalizado})]\n{veredicto}"
             )
         except Exception as e:
+            t_juez_dur = time.monotonic() - t_juez_inicio
+            print(f"[ENJAMBRE] Juez {modelo_final} falló/timeout tras {t_juez_dur:.2f}s -> Fallback DeepSeek")
             log.warning(
-                "Juez %s (%s) no respondió a tiempo (%s: %s); fusionando especialistas.",
+                "Juez %s (%s) falló o superó %.1fs (%s: %s); sintetizando con DeepSeek chat.",
                 modelo_final,
                 nivel_normalizado,
+                timeout_juez,
                 type(e).__name__,
                 e,
             )
-            if opinion_deepseek or opinion_chatgpt or opinion_openrouter:
-                rescate = (
-                    f"[Enjambre Multi-Cerebro · Rescate directo de Especialistas]\n"
-                    f"[DEEPSEEK]\n{bloque_ds}\n\n"
-                    f"[CHATGPT]\n{bloque_gpt}"
+            sintesis_ds = _sintetizar_fallback_deepseek(prompt_sintesis)
+            if sintesis_ds:
+                return seguridad.ocultar_secretos(
+                    f"[Enjambre Multi-Cerebro · Juez Fallback DeepSeek]\n{sintesis_ds}"
                 )
+            if opinion_deepseek or opinion_minimax or opinion_kimi or opinion_openrouter:
+                partes = ["[Enjambre Multi-Cerebro · Rescate directo de Especialistas]"]
+                if opinion_deepseek:
+                    partes.append(f"[DEEPSEEK API]\n{opinion_deepseek}")
+                if opinion_minimax:
+                    partes.append(f"[MINIMAX M3.1 FLASH]\n{opinion_minimax}")
+                if opinion_kimi:
+                    partes.append(f"[KIMI 3.1 PRO]\n{opinion_kimi}")
                 if opinion_openrouter:
-                    rescate += f"\n\n[OPENROUTER ({openrouter_api.obtener_modelo()})]\n{opinion_openrouter}"
-                return seguridad.ocultar_secretos(rescate)
+                    partes.append(f"[OPENROUTER ({openrouter_api.obtener_modelo()})]\n{opinion_openrouter}")
+                return seguridad.ocultar_secretos("\n\n".join(partes))
             raise
+        finally:
+            pool_juez.shutdown(wait=False)
 
 
 _cliente_enjambre: ClienteEnjambreWeb | None = None
@@ -689,7 +427,7 @@ def consultar_enjambre_multicerebro(
     nivel_juez: str = gemini_web.PENSAMIENTO_MEDIO,
     timeout: float = TIMEOUT_ENJAMBRE_TOTAL,
 ) -> str:
-    """Ejecuta el Enjambre Multi-Cerebro en el hilo dedicado de Playwright (timeout 120s) y devuelve el veredicto."""
+    """Ejecuta el Enjambre Multi-Cerebro (DeepSeek API + MiniMax/Kimi + OpenRouter + Juez Neo Medio) y devuelve el veredicto."""
     consulta_limpia = (consulta or "").strip()
     if not consulta_limpia:
         return "Indicá la consulta o problema técnico para someter al Enjambre Multi-Cerebro."
@@ -700,4 +438,3 @@ def consultar_enjambre_multicerebro(
         modelo_juez,
         nivel_juez,
     ).result(timeout=timeout)
-

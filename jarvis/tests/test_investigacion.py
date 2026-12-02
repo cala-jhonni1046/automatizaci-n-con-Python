@@ -80,7 +80,7 @@ path = /var/lib/trytond</code></pre>
     assert "Links de barra lateral" not in resultado
     assert "Copyright pie de página ruidoso" not in resultado
 
-    # Verifica que investigar_a_fondo delega a Gemini Neo en nivel Alto
+    # Verifica que investigar_a_fondo delega a Gemini Neo (Medio por defecto, Alto si se pide 'en alto')
     llamadas_gemini = []
     monkeypatch.setattr(
         herramientas.gemini_web,
@@ -88,9 +88,9 @@ path = /var/lib/trytond</code></pre>
         lambda msg, ruta=None, imagen=None, timeout=0: llamadas_gemini.append((msg, ruta)) or f"Fuente: {url_doc}",
     )
     out = herramientas.investigar_a_fondo("configurar trytond postgresql")
-    assert "[Gemini Neo · pensamiento Alto]" in out
+    assert "[Gemini Neo · pensamiento Medio]" in out
     assert llamadas_gemini[0][1].modelo == "Neo"
-    assert llamadas_gemini[0][1].pensamiento == "Alto"
+    assert llamadas_gemini[0][1].pensamiento == "Medio"
 
 
 # ---------------------------------------------------------------- límite de 12.000 caracteres y prioridad <pre><code>
@@ -353,7 +353,7 @@ def test_investigar_a_fondo_aplica_corrector_fonetico(monkeypatch):
         lambda msg, ruta=None, imagen=None, timeout=0: consultas_vistas.append((msg, ruta.modelo, ruta.pensamiento)) or "OK",
     )
     herramientas.investigar_a_fondo("conectar divi builder con genugel y triton en posgre")
-    assert consultas_vistas == [("conectar DBeaver con GNU Health y Tryton en PostgreSQL", "Neo", "Alto")]
+    assert consultas_vistas == [("conectar DBeaver con GNU Health y Tryton en PostgreSQL", "Neo", "Medio")]
 
 
 # ---------------------------------------------------------------- temperatura 0.1 y Ley de Precisión Absoluta
